@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Co-author follow-up: association tests for upwelling, warm-water traps, temperature inversions and river plumes
+# on the existing v2 environment states (no retraining, CPU only), plus the parent-class counts.
+#   counts       naturenet.environment.level_counts   fine / parent / k30 / k20 / k12 classes in scenes and tracks
+#   scene_fine   sit_fuse.xai.cluster_interpret --external_only   rule-feature enrichment of the fine states;
+#                writes the pooled thresholds every later job reuses (external_feature_thresholds.csv)
+#   scene_level  the same at parent, k30, k20, k12 and for the MBON Seascapes classes (fine thresholds reused)
+#   tracks       naturenet.drivers.habitat_tests --part features   use vs availability by behavioural mode
+# Outputs: <SF_ROOT>/COP_<SP>_V2/xai/features_<level>/external_{enrichment,association,feature_thresholds,
+#          feature_prevalence}.csv, <BASE>/drivers/habitat_tests/rule_features/feature_use.csv (+ contrast, png),
+#          <BASE>/drivers/level_counts/<species>_level_counts.csv. Existing xai/interpret_* folders are not touched.
+#   bash scripts/run_feature_associations_v2.sh                # both species
+#   bash scripts/run_feature_associations_v2.sh sharks         # one species
+#   DRY=1 bash scripts/run_feature_associations_v2.sh          # write the plan + launcher dry run only
+#   FORCE=1 ...                                                # rerun jobs that are already done
+set -euo pipefail
+
+# ----------------------------------------------------------------------------- settings
+NN_SRC=/home/nlahaye/NatureNet/src
+PY=/home/nlahaye/SIT_FUSE/.pixi/envs/default/bin/python
+S=/data/nlahaye/NatureNet/launcher
+SFC="$("$PY" -c 'import os, sit_fuse; print(os.path.join(os.path.dirname(sit_fuse.__file__), "config"))')"
+SF_ROOT=/data/nlahaye/output/Learnergy                       # COP_WHALE_V2 / COP_SHARK_V2 live here
+NN_ROOT=/data/nlahaye/NatureNet
+SEASCAPE_ROOT=/data/nlahaye/NatureNet_Env/Seascapes/v2
+RULES="$NN_SRC/naturenet/config/v2/drivers/feature_rules_v2.yaml"
+LEVELS="parent k30 k20 k12 seascape"
+KS="30 20 12"
+NUM_CHILD=5                                                  # SIT-FUSE cluster.heir.num_classes
+N_TOP=0                                                      # 0 = test every class (not only the 30 most frequent)
+CPUS=24                                                      # 4 scene jobs x 6 cores (each loads every scene)
+JOB_CPUS=6
+SPECIES="${1:-whales sharks}"
+DRY="${DRY:-0}"
+FORCE="${FORCE:-0}"
+PLAN="$S/feature_associations.yaml"
+# ----------------------------------------------------------------------------- end settings
+
+cd "$NN_SRC"
+[ -f "$RULES" ] || { echo "missing $RULES"; exit 1; }
+"$PY" -c "import sit_fuse.xai.feature_rules" || { echo "install the SIT-FUSE feature_rules update first"; exit 1; }
+counts=(); fine=(); lev=(); trk=()
+for sp in $SPECIES; do
+  case "$sp" in
+    whales) sg=whale; base="$NN_ROOT/Blue_Whale_v2";      tool=hiql_kin/plots/series_hiavi_s1 ;;
+    sharks) sg=shark; base="$NN_ROOT/Hammerhead_Out_v2"; tool=hiql_kin/plots/series_hiavi_s1 ;;
+    *) echo "unknown species $sp"; exit 1 ;;
+  esac
+  X="$SFC/model/copernicus_${sg}_v2_xai.yaml"
+  XD="$SF_ROOT/COP_${sg^^}_V2/xai"
+  HJ="$SF_ROOT/COP_${sg^^}_V2/hierarchy/cluster_hierarchy.json"
+  [ -f "$X" ] || { echo "SKIP $sp (no $X; run STAGE=seascape_xai once to build it)"; continue; }
+  # level counts: fine mapper of the fine run, each level's mapper, the hierarchy and the primary final series
+  LJ="parent=$base/levels/parent/env_clusters/final_env_maps__level.json"
+  for k in $KS; do LJ="$LJ k$k=$base/levels/k$k/env_clusters/final_env_maps__level.json"; done
+  counts+=("      - {sg: $sg, args: \"--tag $sp --out_dir $base/drivers/level_counts --fine_level_json $base/env_clusters/final_env_maps__level.json --level_json $LJ --hierarchy_json $HJ --series_dir $base/final/$tool --ks $KS --num_child $NUM_CHILD\", out: \"$base/drivers/level_counts/${sp}_level_counts.csv\"}")
+  fine+=("      - {sg: $sg, x: \"$X\", out: \"$XD/features_fine\"}")
+  for lv in $LEVELS; do
+    case "$lv" in
+      parent)   args="--level parent" ;;
+      seascape) args="--label_pattern '$SEASCAPE_ROOT/$sp/seascape_${sp}_t{t}.tif' --label_scale 1" ;;
+      k*)       args="--level coarse --k ${lv#k} --hierarchy_json $HJ" ;;
+    esac
+    if [[ "$lv" == k* ]] && [ ! -f "$HJ" ]; then echo "SKIP $sp $lv (no $HJ)"; continue; fi
+    lev+=("      - {sg: $sg, lv: $lv, x: \"$X\", args: \"$args\", out: \"$XD/features_$lv\", thr: \"$XD/features_fine/external_feature_thresholds.csv\"}")
+  done
+  trk+=("      - {sg: $sg, yml: naturenet/config/v2/drivers/${sp}_habitat_rule_features.yaml, out: \"$base/drivers/habitat_tests/rule_features\"}")
+done
+[ ${#fine[@]} -gt 0 ] || { echo "nothing to run"; exit 0; }
+
+ENV="{JAX_PLATFORMS: cpu, NATURENET_JAX_PLATFORM: cpu, CUDA_VISIBLE_DEVICES: \"\", OMP_NUM_THREADS: \"$JOB_CPUS\", MKL_NUM_THREADS: \"$JOB_CPUS\"}"
+cat > "$PLAN" <<YAML
+# generated by scripts/run_feature_associations_v2.sh; edit the script, not this file
+launcher: {state_dir: "$S/feature_associations", gpus: none, cpus: $CPUS, retries: 0}
+vars: {py: "$PY", rules: "$RULES"}
+jobs:
+  - name: counts
+    cmd: "{py} -m naturenet.environment.level_counts {args}"
+    cases:
+$(printf '%s\n' "${counts[@]}")
+    id_keys: [sg]
+    cpus: 1
+    creates: ["{out}"]
+    env: $ENV
+  - name: scene_fine
+    cmd: "{py} -m sit_fuse.xai.cluster_interpret -y {x} --no_reference --external_only --rules_yaml {rules} --n_top_clusters $N_TOP --out_subdir features_fine"
+    cases:
+$(printf '%s\n' "${fine[@]}")
+    id_keys: [sg]
+    cpus: $JOB_CPUS
+    creates: ["{out}/external_feature_thresholds.csv", "{out}/external_enrichment.csv"]
+    env: $ENV
+  - name: scene_level
+    cmd: "{py} -m sit_fuse.xai.cluster_interpret -y {x} --no_reference --external_only --rules_yaml {rules} --thresholds_csv {thr} --n_top_clusters $N_TOP --out_subdir features_{lv} {args}"
+    cases:
+$(printf '%s\n' "${lev[@]}")
+    id_keys: [sg, lv]
+    after: [{name: scene_fine, on: [sg]}]
+    cpus: $JOB_CPUS
+    creates: ["{out}/external_enrichment.csv"]
+    env: $ENV
+  - name: tracks
+    cmd: "{py} -m naturenet.drivers.habitat_tests -y {yml} --part features"
+    cases:
+$(printf '%s\n' "${trk[@]}")
+    id_keys: [sg]
+    after: [{name: scene_fine, on: [sg]}]
+    cpus: 2
+    creates: ["{out}/feature_use.csv"]
+    env: $ENV
+YAML
+echo "wrote $PLAN"
+F=(); [ "$FORCE" = "1" ] && F=(--force)
+"$PY" -m sit_fuse.local_launcher run "$PLAN" --dry-run ${F[@]+"${F[@]}"}
+[ "$DRY" = "1" ] || "$PY" -m sit_fuse.local_launcher run "$PLAN" ${F[@]+"${F[@]}"}

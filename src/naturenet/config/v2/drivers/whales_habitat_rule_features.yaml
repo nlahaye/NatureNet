@@ -1,0 +1,27 @@
+# Rule-feature use vs availability by behavioural mode, whales (co-author follow-up; v2 environments only).
+# Same steps, tools, available points and bootstrap as whales_habitat_tests.yaml, own out_dir, so the existing
+# feature_use.csv is not touched. Rules: feature_rules_v2.yaml; percentile cuts fixed at the scene-level (fine)
+# values from SIT-FUSE cluster_interpret --external_only (run that first). Rules whose channels are not in the
+# sampled track inputs are skipped (listed in the log).
+#   python -m naturenet.drivers.habitat_tests -y config/v2/drivers/whales_habitat_rule_features.yaml --part features
+habitat_tests:
+  species: whales
+  out_dir: /data/nlahaye/NatureNet/Blue_Whale_v2/drivers/habitat_tests/rule_features/
+  sample_inputs_yaml: config/v2/environment/whales_sample_inputs_v2.yaml
+  availability:
+    sample_inputs_yaml: config/v2/environment/whales_sample_inputs_v2.yaml
+    avl_dir: /data/nlahaye/NatureNet/Blue_Whale_v2/drivers/availability/
+    n_available: 10
+    seed: 0
+  tools:
+    - {label: hiql_kin_k5,     series_dir: /data/nlahaye/NatureNet/Blue_Whale_v2/final/hiql_kin/plots/series_hiavi_s1}
+    - {label: swirl_kin_s2_k5, series_dir: /data/nlahaye/NatureNet/Blue_Whale_v2/final/swirl_kin/plots/series_linear_s2}
+    - {label: swirl_kin_s1_k5, series_dir: /data/nlahaye/NatureNet/Blue_Whale_v2/final/swirl_kin/plots/series_linear_s1}
+  mode_at: step
+  n_boot: 1000
+  seed: 0
+  features:
+    threshold_source: pooled          # no fronts / eddies here, so no scene_feature_stats.csv is read
+    rules_yaml: config/v2/drivers/feature_rules_v2.yaml
+    rules_thresholds_csv: /data/nlahaye/output/Learnergy/COP_WHALE_V2/xai/features_fine/external_feature_thresholds.csv
+    masks: {}

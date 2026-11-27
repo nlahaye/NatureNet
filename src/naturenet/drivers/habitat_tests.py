@@ -44,7 +44,13 @@ YAML (top-level or under habitat_tests:), see config/v2/drivers/<species>_habita
   tools: [{label, series_dir}]          exported final-run series (plots/series_<model>_<order>)
   mode_at: step | fix,  n_boot, seed
   features: {fronts: {name: {channel, percentile}}, eddy: {channel, threshold, polarity_channel}, threshold_source,
-             masks: {name: {channel, op: ">" | "<" | ">=" | "<=", value}}}
+             masks: {name: rule}, rules_yaml, rules_thresholds_csv}
+             a mask is a naturenet.drivers.feature_rules rule: the simple {channel, op, value} form, or compound
+             {all: [...]} / {any: [...]} / {not: ...} conditions with minus, abs, percentile (pooled over used +
+             available values), missing and among. rules_yaml (file with rules:) adds masks; rules_thresholds_csv
+             (e.g. SIT-FUSE xai/<dir>/external_feature_thresholds.csv) fixes percentile cuts at the scene-level
+             values so track and scene tests share one absolute threshold. Masks whose channels were not sampled
+             are skipped with a message. Resolved cuts -> feature_thresholds_<tool>.csv.
   scene_stats / lagged: see naturenet.drivers.lagged_env
   lags: {base: d0, channels: [...] (null = every lagged channel)}
   seasons: {groups: {name: [months]}, contrast: [a, b], channels: [...]}
@@ -344,7 +350,9 @@ def _thresholds(spec, dates, U, A, names):
     src = ft.get("threshold_source", "scene")
     out = {}
     pooled = lambda c: np.concatenate([U[:, names.index(c)], A[:, :, names.index(c)].ravel()])
-    if src == "scene":
+    if src == "scene" and not (ft.get("fronts") or ft.get("eddy")):
+        pass                                                # masks / rules only: no scene statistics needed
+    elif src == "scene":
         csv = (spec.get("scene_stats") or {}).get("csv") or os.path.join(spec["out_dir"], "scene_feature_stats.csv")
         if not os.path.exists(csv):
             raise FileNotFoundError(f"{csv} (run lagged_env --part scene, or set features.threshold_source: pooled)")
@@ -400,14 +408,39 @@ def feature_masks(spec, V, names, thr):
             vr = valid & np.isfinite(r)
             out += [b(core & (r > 0), vr), b(core & (r < 0), vr)]
             fn += ["eddy_core_cyclonic", "eddy_core_anticyclonic"]
-    for name, mk in (ft.get("masks") or {}).items():
-        if mk["channel"] in names:
-            x = col(mk["channel"])
-            out.append(b(OPS[mk.get("op", ">")](x, float(mk["value"])), np.isfinite(x)))
+    rules = _mask_rules(spec)
+    if rules:
+        from naturenet.drivers.feature_rules import evaluate_all, thresholds_from_csv
+        fixed = dict(thr.get("_rules_fixed") or {})
+        csv = ft.get("rules_thresholds_csv")
+        if csv and not fixed:
+            fixed = thresholds_from_csv(csv)
+        idx = {c: i for i, c in enumerate(names)}
+        pool = thr.get("_rules_pool")                       # used + available values: thresholds pooled over both
+        blocks = [lambda c, a=pool if pool is not None else V: a[..., idx[c]]]
+        res, log = evaluate_all(rules, blocks, fixed, available=set(names))
+        thr["_rules_fixed"] = {r["path"]: r["threshold"] for r in log if r["source"] in ("pooled", "fixed")}
+        thr.setdefault("_rules_log", log)
+        get = lambda c: V[..., idx[c]]
+        from naturenet.drivers.feature_rules import evaluate
+        for name, r in rules.items():
+            if name not in res:
+                continue
+            m, v = evaluate(r, get, thr["_rules_fixed"], name)
+            out.append(b(m, v))
             fn.append(name)
     if not out:
         raise ValueError("no feature channel of features.* is in the sampled inputs")
     return np.stack(out, -1), fn
+
+
+def _mask_rules(spec):
+    ft = spec["features"]
+    rules = dict(ft.get("masks") or {})
+    if ft.get("rules_yaml"):
+        from naturenet.drivers.feature_rules import load_rules
+        rules.update(load_rules(abs_cfg(ft["rules_yaml"])))
+    return rules
 
 
 def feature_channels(spec):
@@ -418,7 +451,9 @@ def feature_channels(spec):
         ch.append(ft["eddy"]["channel"])
         if ft["eddy"].get("polarity_channel"):
             ch.append(ft["eddy"]["polarity_channel"])
-    ch += [m["channel"] for m in (ft.get("masks") or {}).values()]
+    from naturenet.drivers.feature_rules import rule_vars
+    for r in _mask_rules(spec).values():
+        ch += rule_vars(r)
     return list(dict.fromkeys(ch))
 
 
@@ -426,8 +461,12 @@ def run_features(spec, design, label, Wb, out):
     U, names = design.values("inputs", feature_channels(spec), "used")
     A, _ = design.values("inputs", names, "avail")
     thr = _thresholds(spec, design.steps["date"], U, A, names)
+    if _mask_rules(spec):                                   # pooled rule percentiles over used + available values
+        thr["_rules_pool"] = np.concatenate([U, A.reshape(-1, A.shape[-1])])
     E, fn = feature_masks(spec, U, names, thr)
     X, _ = feature_masks(spec, A, names, thr)
+    if thr.get("_rules_log"):
+        atomic_csv(pd.DataFrame(thr["_rules_log"]), os.path.join(out, f"feature_thresholds_{label}.csv"))
     d = design.steps.assign(_aidx=design.aidx)
     t, _ = feature_table(d, E, X, fn, Wb)
     c = mode_vs_rest(d, E, X, fn, Wb)

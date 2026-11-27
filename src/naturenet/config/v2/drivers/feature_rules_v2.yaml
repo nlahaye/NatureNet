@@ -1,0 +1,59 @@
+# Rule-based environmental features (co-author follow-up: upwelling, warm-water traps, temperature inversions,
+# river plumes). One file for both species and both tools:
+#   scenes  python -m sit_fuse.xai.cluster_interpret -y <copernicus_*_v2_xai.yaml> --external_only \
+#               --rules_yaml <this file> --out_subdir features_<level> ...      (cluster / class enrichment)
+#   tracks  naturenet.drivers.habitat_tests features.rules_yaml: <this file>   (use vs availability by mode)
+# Syntax: naturenet.drivers.feature_rules / sit_fuse.xai.feature_rules. Percentiles are pooled over every labelled
+# scene pixel (scenes) or over used + available points (tracks); the track configs reuse the scene cuts through
+# rules_thresholds_csv so both tests apply the same absolute thresholds. Rules whose channels were not sampled
+# along the tracks are skipped there (whales: no bottomT / sst_minus_bottomT; both: no thetao_* levels).
+# Channel names: cmems_env v2 scenes (sst = OSTIA degC; thetao_<z>m = GLORYS levels 0/50/100/200/500 m;
+# strat_0_100m = thetao_0m - thetao_100m; sst_minus_bottomT = thetao_0m - bottomT; ekman_pumping m/day, + = up;
+# sst_anom30d = sst - trailing 30-day mean; sos_0m = MOB SSS; dist_coast_km; depth_m positive down).
+rules:
+  # Upwelling: upwelling-favourable Ekman pumping with a cool 30-day SST anomaly (the response, not only the forcing)
+  upwelling:
+    all:
+      - {var: ekman_pumping, op: ">", value: 0.0}
+      - {var: sst_anom30d, op: "<", value: 0.0}
+  upwelling_ekman_only:                 # forcing alone (= the existing habitat_tests ekman_upwelling mask)
+    var: ekman_pumping
+    op: ">"
+    value: 0.0
+
+  # Warm-water trap: shallow, vertically mixed water that is warm for the region (heat retained over banks / shelf)
+  warm_water_trap:
+    all:
+      - {var: depth_m, op: "<", value: 200}
+      - {var: sst_minus_bottomT, op: "<", value: 1.0}
+      - {var: sst, op: ">", percentile: 75}
+
+  # Temperature inversion: a deeper GLORYS level warmer than the one above by > 0.2 degC. Levels below the sea
+  # floor are NaN and count as no inversion there (missing: false), so shallow banks stay in the test as "no
+  # resolvable inversion"; read the result with the depth mix of each class in mind.
+  temperature_inversion:
+    any:
+      - {var: thetao_50m, minus: thetao_0m, op: ">", value: 0.2, missing: "false"}
+      - {var: thetao_100m, minus: thetao_50m, op: ">", value: 0.2, missing: "false"}
+      - {var: thetao_200m, minus: thetao_100m, op: ">", value: 0.2, missing: "false"}
+      - {var: thetao_500m, minus: thetao_200m, op: ">", value: 0.2, missing: "false"}
+  inversion_0_100m:                     # coarse proxy available along the tracks (strat_0_100m < -0.2 degC)
+    var: strat_0_100m
+    op: "<"
+    value: -0.2
+
+  # River plume: low-salinity coastal water (lowest SSS decile among cells within 50 km of the coast)
+  river_plume:
+    all:
+      - {var: dist_coast_km, op: "<", value: 50, abs: true}
+      - var: sos_0m
+        op: "<"
+        percentile: 10
+        among: {var: dist_coast_km, op: "<", value: 50, abs: true}
+  river_plume_100km:                    # sensitivity: wider coastal band
+    all:
+      - {var: dist_coast_km, op: "<", value: 100, abs: true}
+      - var: sos_0m
+        op: "<"
+        percentile: 10
+        among: {var: dist_coast_km, op: "<", value: 100, abs: true}
