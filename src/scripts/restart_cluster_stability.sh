@@ -63,9 +63,9 @@ EOF
     if [[ -d "${out}/full_model" && -n "$(ls -A "${out}/full_model" 2>/dev/null)" ]]; then pre=1; fi
     [[ "${TRUST_DBN_CKPT}" -eq 1 && -f "${out}/encoder/dbn.ckpt" ]] && pre=1
     [[ "${TRUST_DC_CKPT}" -eq 1 && -f "${out}/full_model/deep_cluster.ckpt" ]] && { pre=1; ft=1; }
-    [[ ${pre} -eq 1 ]] && touch "$${STATE_DIR}/precheck/{sg}_seed{seed}.pretrain.ok"
-    [[ ${ft}  -eq 1 ]] && touch "$${STATE_DIR}/precheck/{sg}_seed{seed}.finetune.ok"
-    [[ ${gen} -eq 1 ]] && touch "$${STATE_DIR}/precheck/{sg}_seed{seed}.generate.ok"
+    [[ ${pre} -eq 1 ]] && touch "${mk}.pretrain.ok"
+    [[ ${ft}  -eq 1 ]] && touch "${mk}.finetune.ok"
+    [[ ${gen} -eq 1 ]] && touch "${mk}.generate.ok"
     echo "${sg} seed${s}: holdout rasters ${n_done}/${n_test}; complete: pretrain=${pre} finetune=${ft} generate_output=${gen}"
   done
 done
