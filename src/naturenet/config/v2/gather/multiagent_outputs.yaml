@@ -1,0 +1,49 @@
+# Gather spec (naturenet.misc.gather_outputs) for multi-agent outputs, finished or partial, of one species.
+# Read-only on the run dirs; safe while the launcher runs. Files mid-write (atomic *.tmp<pid>) are never matched.
+#   python -m naturenet.misc.gather_outputs -y multiagent_outputs.yaml --vars SP=whales R=/data/.../Blue_Whale_v2 \
+#       P=<progress dir> --stamp <stamp>
+# Groups: ma_results ma_parts ma_final_npz ma_levels ma_downstream progress launcher (ma_independent_fits off).
+vars:
+  SP: whales
+  R: /data/nlahaye/NatureNet/Blue_Whale_v2
+  S: /data/nlahaye/NatureNet/launcher
+  STATE: "{S}/ma_kin_tools"
+  P: /data/nlahaye/NatureNet/gathered/progress
+out_dir: /data/nlahaye/NatureNet/gathered/
+name: "{SP}_multiagent"
+split_mb: 1900
+defaults: {max_file_mb: 200, follow_symlinks: false}
+groups:
+  - name: ma_results                     # merged summaries, CV / sync / kinematics tables, plots, coupling power
+    roots: ["{R}/multiagent", "{R}/multiagent_scales_kin"]
+    exclude: ["**/series_K*/**", "**/parts/**", "decision_context/**"]
+  - name: ma_parts                       # finished CV parts: cv_K<K>_obs.csv, cv_K<K>_null####.csv, envnull
+    roots: ["{R}/multiagent", "{R}/multiagent_scales_kin"]
+    include: ["**/parts/**/cv_K*.csv"]
+    note: "observed parts appear only when a whole leave-one-animal-out pass ends; see progress for running ones"
+  - name: ma_final_npz                   # full-data fits after a merge (ma_final_K<K>*.npz)
+    roots: ["{R}/multiagent", "{R}/multiagent_scales_kin"]
+    include: ["**/ma_final_K*.npz", "**/ma_pairs.npz"]
+    exclude: ["**/parts/**"]
+    exts: [npz]
+    max_file_mb: 500
+  - name: ma_independent_fits            # cached independent fits per (K, held-out animal); large, off by default
+    enabled: false
+    roots: ["{R}/multiagent", "{R}/multiagent_scales_kin"]
+    include: ["**/parts/**/base_K*.pkl"]
+    exts: [pkl]
+    max_file_mb: 2000
+  - name: ma_levels                      # multi-agent coupling screen at the environment levels
+    roots: ["{R}/levels"]
+    include: ["*/multiagent/**", "ma_compare_levels/**"]
+    exclude: ["**/series_K*/**", "**/parts/**"]
+  - name: ma_downstream                  # 14m: decision contexts and habitat tests on the multi-agent fits
+    roots: ["{R}/multiagent/decision_context", "{R}/drivers/habitat_tests_ma"]
+  - name: progress                       # launcher_progress snapshot (job status, ETAs, interim CV rows)
+    roots: ["{P}"]
+  - name: launcher                       # plans, status, markers and logs of the multi-agent state dirs
+    roots: ["{STATE}", "{S}/ma_v2_screen.yaml", "{S}/ma_v2_full.yaml", "{S}/ma_v2_screen_{SP}.yaml",
+            "{S}/ma_v2_full_{SP}.yaml", "{S}/ma_v2_downstream_{SP}.yaml", "{S}/ma_v2_downstream_{SP}",
+            "{S}/ma_v2_levels_{SP}_screen.yaml", "{S}/ma_v2_levels_{SP}_full.yaml", "{S}/ma_v2_levels_{SP}"]
+    include: ["*.yaml", "status.csv", "logs/*", "markers/*"]
+    exts: []

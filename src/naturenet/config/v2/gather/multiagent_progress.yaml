@@ -1,0 +1,31 @@
+# Parse spec for naturenet.misc.launcher_progress: interim results of multi-agent CV jobs (run_hiavi_multiagent,
+# run_swirl_multiagent, run_scales_multiagent; plan_jobs --multiagent / --scales_multiagent).
+# The obs part writes cv_K<K>_obs.csv only when the whole leave-one-animal-out pass ends, so while it runs the only
+# per-held-out-animal results are the lines run_cv prints:
+#   <model> K=<K> hold <animal> <variant> null <id>: alpha <a> dLL/step <d> (context steps <n>, dLL there <dc>)
+# Null parts run quietly and print "K=<K>: null replicate <r> done" per replicate.
+parsers:
+  - name: ma_cv_rows
+    jobs: ["ma_obs.*", "msc_obs.*", "ma_merge.*", "msc_merge.*"]
+    regex: '^(?P<model>\S+) K=(?P<K>\d+) hold (?P<heldout>\S+) (?P<variant>\S+)\s+null\s+(?P<null_id>-?\d+): alpha (?P<alpha>\S+) dLL/step (?P<d_per_step>\S+) \(context steps (?P<n_conc_steps>\d+), dLL there (?P<d_conc_per_step>\S+)\)'
+    numeric: [K, null_id, alpha, d_per_step, n_conc_steps, d_conc_per_step]
+    unit: heldout
+    totals:
+      - {regex: 'held-out animals from the concurrency report \((\d+)\)', source: heldout_selection}
+      # rows of the printed concurrency table (index, variant, animal, seqs, steps, steps_with_context, frac, mean_w);
+      # counts all animals, so it is an upper bound when multiagent.heldout_animals is set explicitly
+      - {unique_regex: '^\s*\d+\s+\S+\s+(\S+)\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s*$', source: concurrency_table}
+    summary:
+      where: {null_id: -1}
+      by: [job, model, K, variant]
+      aggs: {heldout: nunique, d_per_step: [mean, median, min, max], d_conc_per_step: mean, alpha: mean,
+             n_conc_steps: sum}
+      positive: d_per_step
+  - name: ma_null_reps
+    jobs: ["ma_null.*", "msc_null.*"]
+    regex: '^K=(?P<K>\d+): null replicate (?P<null_id>\d+) done'
+    numeric: [K, null_id]
+    unit: null_id
+    totals:
+      - {cmd_range: 'null:(\d+)-(\d+)', source: cmd}
+      - {cmd_regex: 'null:\d+(\s|$)', value: 1, source: cmd}
