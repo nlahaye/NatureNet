@@ -209,6 +209,11 @@ def ma_conf(yml_conf):
     m["variants"] = expand_variant_grid(m["variants"], m.get("variant_grid"))
     for v in m["variants"].values():
         split_variant(v)
+    # null_test_variants (optional) replaces null_variants for the null jobs only. It is left out of the parts
+    # fingerprint, so a config that adds it (e.g. to test a kernel picked from the screen, inside the
+    # selection-aware max) reuses the observed parts of the screen run.
+    if m.get("null_test_variants"):
+        m["null_variants"] = m["null_test_variants"]
     if m["null_variants"] in ("all", ["all"]):
         m["null_variants"] = list(m["variants"])
     bad = [v for v in m["null_variants"] if v not in m["variants"]]
@@ -616,7 +621,7 @@ def _fingerprint(yml_conf):
     import hashlib
     y = json.loads(json.dumps(yml_conf, sort_keys=True, default=str))
     m = y.get("multiagent") or {}
-    for k in ("n_null", "n_null_sync", "null_kind", "env_null"):     # null settings do not change the obs parts
+    for k in ("n_null", "n_null_sync", "null_kind", "env_null", "null_test_variants"):  # null settings: not obs parts
         m.pop(k, None)
     return hashlib.sha1(json.dumps(y, sort_keys=True).encode()).hexdigest()[:12]
 
@@ -685,11 +690,17 @@ def _part_csv(folder, K, null_id, null_kind="time_shift"):
     return os.path.join(folder, f"cv_K{int(K)}_obs.csv" if null_id < 0 else f"cv_K{int(K)}_{tag}{int(null_id):04d}.csv")
 
 
-def _cv_part(folder, K, null_id, compute, null_kind="time_shift"):
-    """Rows of one CV pass: read the part file if present, else compute and write it."""
+def _cv_part(folder, K, null_id, compute, null_kind="time_shift", expect=None):
+    """Rows of one CV pass: read the part file if present, else compute and write it.
+    expect: variant names the part must contain; a null part written with a smaller null-variant set (e.g. before
+    null_test_variants was added) is recomputed instead of silently mixing variant sets."""
     path = _part_csv(folder, K, null_id, null_kind) if folder else None
     if path and os.path.exists(path):
-        return pd.read_csv(path).to_dict("records")
+        old = pd.read_csv(path)
+        miss = sorted(set(expect or ()) - set(old["variant"].astype(str))) if "variant" in old else []
+        if not miss:
+            return old.to_dict("records")
+        print(f"part {os.path.basename(path)} lacks null variant(s) {miss}: recomputing")
     rows = compute()
     if path:
         atomic_to_csv(pd.DataFrame(rows), path, index=False)
@@ -796,7 +807,7 @@ def run_multiagent(yml_conf, Ks=None, skip_null=False, verbose=True, backend=Non
             if do_obs:
                 _cv_part(folder, K, -1, lambda: run_cv(bk, conf, pc, K, variants, base_cache=cache, verbose=verbose))
             for r in null_ids:
-                _cv_part(folder, K, r, lambda: null_cv(K, r, cache, False), null_kind)
+                _cv_part(folder, K, r, lambda: null_cv(K, r, cache, False), null_kind, expect=nv)
                 if verbose:
                     print(f"K={K}: null replicate {r} done")
         print("wrote parts in", folder)
@@ -811,7 +822,7 @@ def run_multiagent(yml_conf, Ks=None, skip_null=False, verbose=True, backend=Non
         rows_k = _cv_part(folder, K, -1, lambda: run_cv(bk, conf, pc, K, variants, base_cache=cache, verbose=verbose))
         if not skip_null:
             for r in range(n_null):
-                rows_k += _cv_part(folder, K, r, lambda: null_cv(K, r, cache, False), null_kind)
+                rows_k += _cv_part(folder, K, r, lambda: null_cv(K, r, cache, False), null_kind, expect=nv)
                 if verbose:
                     print(f"K={K}: {null_kind} null replicate {r + 1}/{n_null} done")
         rows += rows_k
