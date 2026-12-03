@@ -57,19 +57,67 @@ animations:
       - {name: "HIQL K=5 independent", kind: multiagent, path: "{root}/multiagent/multiagent_kin/ma_final_K5.npz", fit: indep}
       - {name: "HIQL K=5 coupled (temporal)", kind: multiagent, path: "{root}/multiagent/multiagent_kin/ma_final_K5.npz", fit: temporal}
       - {name: "HIQL K=5 coupled (proximity)", kind: multiagent, path: "{root}/multiagent/multiagent_kin/ma_final_K5.npz", fit: proximity}
-  - name: ma_scales_hiql
+  # Revised multi-agent figures (Dec 2026 results). proximity_wide is the coupling kernel that passed the time-shift
+  # null (SWIRL+kin: +0.011 nats/step, 8/10 animals, p = 0.048; HIQL scales S2_N1_R2: p = 0.048, 28/42 animals).
+  # One job per season: the 2015 (2015-07-07 .. 2016-01-01) and 2017 (2017-07-10 .. 2017-12-14) deployments never
+  # overlap, so 'within' keeps the most-concurrent 45-day window inside each one. Class colours and HIQL-aligned
+  # mode numbers as in the single-animal figures; panels whose fit is missing from the npz are skipped.
+  - name: ma_swirl_kin_2015
     mode: multi
-    select: {window_days: 45, frame_days: 1, max_animals: 12}
+    colour_by: class
+    jump_filter: {max_speed_kmh: 20}
+    break_gap_h: 48
+    select: {within: ["2015-07-07", "2016-01-01"], window_days: 45, frame_days: 1, max_animals: 12, max_gap_days: 3}
+    stills: [0.5, -1]
+    still_panels: true
     panels:
-      - {name: "S1_N1 independent", kind: multiagent, path: "{root}/multiagent_scales_kin/multiagent_hiql_scales_S1_N1/ma_final_K5.npz", fit: indep}
-      - {name: "S1_N1 coupled", kind: multiagent, path: "{root}/multiagent_scales_kin/multiagent_hiql_scales_S1_N1/ma_final_K5.npz", fit: temporal}
-      - {name: "S2_N1_R2 coupled", kind: multiagent, path: "{root}/multiagent_scales_kin/multiagent_hiql_scales_S2_N1_R2/ma_final_K5.npz", fit: temporal}
+      - {name: "SWIRL+kin K=5 independent", kind: multiagent, path: "{root}/multiagent/multiagent_swirl_kin/ma_final_K5.npz", fit: indep}
+      - {name: "SWIRL+kin K=5 coupled (proximity_wide)", kind: multiagent, path: "{root}/multiagent/multiagent_swirl_kin/ma_final_K5.npz", fit: proximity_wide}
+  - name: ma_swirl_kin_2017
+    mode: multi
+    colour_by: class
+    jump_filter: {max_speed_kmh: 20}
+    break_gap_h: 48
+    select: {within: ["2017-07-10", "2017-12-14"], window_days: 45, frame_days: 1, max_animals: 12, max_gap_days: 3}
+    stills: [0.5, -1]
+    still_panels: true
+    panels:
+      - {name: "SWIRL+kin K=5 independent", kind: multiagent, path: "{root}/multiagent/multiagent_swirl_kin/ma_final_K5.npz", fit: indep}
+      - {name: "SWIRL+kin K=5 coupled (proximity_wide)", kind: multiagent, path: "{root}/multiagent/multiagent_swirl_kin/ma_final_K5.npz", fit: proximity_wide}
+  - name: ma_scales_hiql_2015
+    mode: multi
+    colour_by: class
+    jump_filter: {max_speed_kmh: 20}
+    break_gap_h: 48
+    select: {within: ["2015-07-07", "2016-01-01"], window_days: 45, frame_days: 1, max_animals: 12, max_gap_days: 3}
+    stills: [0.5, -1]
+    still_panels: true
+    panels:
+      - {name: "HIQL scales S2_N1_R2 independent", kind: multiagent, path: "{root}/multiagent_scales_kin/multiagent_hiql_scales_S2_N1_R2/ma_final_K5.npz", fit: indep}
+      - {name: "HIQL scales S2_N1_R2 coupled (proximity_wide)", kind: multiagent, path: "{root}/multiagent_scales_kin/multiagent_hiql_scales_S2_N1_R2/ma_final_K5.npz", fit: proximity_wide}
+  - name: ma_scales_hiql_2017
+    mode: multi
+    colour_by: class
+    jump_filter: {max_speed_kmh: 20}
+    break_gap_h: 48
+    select: {within: ["2017-07-10", "2017-12-14"], window_days: 45, frame_days: 1, max_animals: 12, max_gap_days: 3}
+    stills: [0.5, -1]
+    still_panels: true
+    panels:
+      - {name: "HIQL scales S2_N1_R2 independent", kind: multiagent, path: "{root}/multiagent_scales_kin/multiagent_hiql_scales_S2_N1_R2/ma_final_K5.npz", fit: indep}
+      - {name: "HIQL scales S2_N1_R2 coupled (proximity_wide)", kind: multiagent, path: "{root}/multiagent_scales_kin/multiagent_hiql_scales_S2_N1_R2/ma_final_K5.npz", fit: proximity_wide}
+  # PENDING: SWIRL scales S1_N2 null pass still running (5/10 at the Dec 3 gather); render once it has a final fit
+  # and a passing null. The other SWIRL-scales variants (S1_N1, S2_N1_R2, S3_N1_dur) lose held-out likelihood when
+  # coupled, so they have no animation job.
   - name: ma_scales_swirl
     mode: multi
-    select: {window_days: 45, frame_days: 1, max_animals: 12}
+    colour_by: class
+    jump_filter: {max_speed_kmh: 20}
+    break_gap_h: 48
+    select: {within: ["2015-07-07", "2016-01-01"], window_days: 45, frame_days: 1, max_animals: 12, max_gap_days: 3}
     panels:
       - {name: "SWIRL S1_N2 independent", kind: multiagent, path: "{root}/multiagent_scales_kin/multiagent_swirl_scales_S1_N2/ma_final_K5.npz", fit: indep}
-      - {name: "SWIRL S1_N2 coupled", kind: multiagent, path: "{root}/multiagent_scales_kin/multiagent_swirl_scales_S1_N2/ma_final_K5.npz", fit: temporal}
+      - {name: "SWIRL S1_N2 coupled (proximity_wide)", kind: multiagent, path: "{root}/multiagent_scales_kin/multiagent_swirl_scales_S1_N2/ma_final_K5.npz", fit: proximity_wide}
 
   # ---------------------------------------------------------------------------------------------------------------
   # 4. Figure renders (manuscript Figure 2 whale panels / Appendix G). Same conventions as sharks_animations.yaml:

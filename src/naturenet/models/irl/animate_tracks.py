@@ -40,7 +40,8 @@ Selection (select): every panel of a job shows the same animal(s) over the same 
   windows      {uid: [start, end]} (or select.start / select.end): explicit calendar windows instead of window.
   multi jobs   all animals of the reference panel (or uids), on a calendar clock of frame_days; window_days long,
                placed where the most animals are tracked together (or start / end dates); max_animals keeps the
-               most-tracked animals of the window; heads older than max_gap_days (3) are hidden.
+               most-tracked animals of the window; heads older than max_gap_days (3) are hidden;
+               within: [start, end] limits the most-concurrent search to that date range (e.g. one season).
 Mode numbers are model-specific (mode 2 of HIQL is not mode 2 of SWIRL); labels come from the exploit / explore
 classification exported with the fit (latent_class, kin_labels_<fit>) or mode_labels.
 Writes <out_dir>/<job>/<job>_<uid or group>.gif|mp4, a still of the last frame (_still.png, for figures) and
@@ -536,6 +537,9 @@ def select_multi(ref, sel):
     d = ref["data"]
     if sel.get("uids"):
         d = d[d["uid"].isin([str(u) for u in sel["uids"]])]
+    if sel.get("within"):                       # limit the most-concurrent search to a date range
+        lo, hi = (pd.Timestamp(t) for t in sel["within"])
+        d = d[(d["timestamp"] >= lo) & (d["timestamp"] < hi + pd.Timedelta(days=1))]
     day = pd.DatetimeIndex(d["timestamp"]).normalize()
     if sel.get("start"):
         start = pd.Timestamp(sel["start"])

@@ -27,7 +27,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import matplotlib.dates as mdates  # noqa: E402
 
-VCOL = {"temporal": "#1f77b4", "proximity": "#d62728"}
+VCOL = {"temporal": "#1f77b4", "proximity": "#d62728", "proximity_wide": "#2ca02c"}
 
 
 def _dates(days):
@@ -107,7 +107,8 @@ def plot_cv(cv, summ, K, path):
     obs, nul = cv[cv["null_id"] < 0], cv[cv["null_id"] >= 0]
     variants = list(dict.fromkeys(obs["variant"]))
     animals = list(dict.fromkeys(obs["heldout"]))
-    fig, axes = plt.subplots(1, 3, figsize=(16, 4.6))
+    fig, axes = plt.subplots(1, 3, figsize=(max(16, 10 + 0.32 * len(animals)), 4.9),
+                             gridspec_kw=dict(width_ratios=[max(1.0, len(animals) / 10), 1, 1]))
     ax = axes[0]
     for j, v in enumerate(variants):
         o = obs[obs["variant"] == v].set_index("heldout").loc[animals]
@@ -121,8 +122,9 @@ def plot_cv(cv, summ, K, path):
                            vals, color=VCOL.get(v, f"C{j}"), s=8, alpha=0.3)
     ax.axhline(0, color="k", lw=0.8)
     ax.set_xticks(range(len(animals)))
-    ax.set_xticklabels([f"{_short(a)}\n(n ctx={int(obs[obs.heldout == a].n_conc_steps.iloc[0])})" for a in animals],
-                       fontsize=8)
+    ax.set_xticklabels([f"{_short(a)} ({int(obs[obs.heldout == a].n_conc_steps.iloc[0])})" for a in animals],
+                       fontsize=7, rotation=55, ha="right", rotation_mode="anchor")
+    ax.set_xlabel("held-out animal (steps with partner context)", fontsize=8)
     ax.set_ylabel("held-out LL gain per step (nats)")
     ax.set_title("Held-out gain by animal (large = observed, small = null)", fontsize=10)
     ax.legend(fontsize=8, frameon=False)
