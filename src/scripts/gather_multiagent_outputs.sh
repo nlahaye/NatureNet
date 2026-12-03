@@ -9,6 +9,7 @@
 #
 # Output per species: /data/nlahaye/NatureNet/gathered/<sp>_multiagent_<stamp>/
 #   progress/PROGRESS.md, progress/jobs.csv, progress/parsed/ma_cv_rows*.csv, progress/tails/...
+#   progress/nulls/MA_NULLS.md, ma_null_interim.csv, ma_null_selection.csv (interim null test from the part files)
 #   <group>.zip (ma_results ma_parts ma_final_npz ma_levels ma_downstream progress launcher), MANIFEST.csv, SUMMARY.md
 set -euo pipefail
 
@@ -27,8 +28,11 @@ MATCH_whales=whale
 # plans to report (globs; missing ones are skipped). Jobs of older plans on the same state dir that are not in these
 # plans are still listed from $STATE (markers / claims / logs), without dependency information.
 PLANS=("$S/ma_v2_screen*.yaml" "$S/ma_v2_full*.yaml" "$S/ma_v2_levels_*.yaml" "$S/ma_v2_downstream_*.yaml"
+       "$S/ma_v2_nulls_*.yaml" "$S/ma_v2_hist_*.yaml"
        "$S/shark_swirl_kin_ma_screen.yaml" "$S/shark_swirl_kin_ma_full.yaml")
-EXTRA_STATE_DIRS=("$STATE")
+# state dirs without (or besides) a plan; missing ones are skipped
+EXTRA_STATE_DIRS=("$STATE" "$S/ma_v2_nulls_whales" "$S/ma_v2_nulls_sharks")
+NULL_K=5                                               # K of the interim null test (part files)
 PARSE_SPEC=naturenet/config/v2/gather/multiagent_progress.yaml
 GATHER_SPEC=naturenet/config/v2/gather/multiagent_outputs.yaml
 TAIL_LINES=60                                          # log lines kept per started job
@@ -46,10 +50,13 @@ for sp in $SPECIES; do
   OUT="$OUT_ROOT/${sp}_multiagent_${STAMP}"
   P="$OUT/progress"
   echo "== $sp -> $OUT"
-  pargs=(--plans "${PLANS[@]}" --state_dirs "${EXTRA_STATE_DIRS[@]}" --parse "$PARSE_SPEC" --match "$M"
-         --out "$P" --tail "$TAIL_LINES")
+  sd=(); for d in "${EXTRA_STATE_DIRS[@]}"; do [ -d "$d" ] && sd+=("$d"); done
+  pargs=(--plans "${PLANS[@]}" --state_dirs "${sd[@]}" --parse "$PARSE_SPEC" --match "$M" --out "$P" --tail "$TAIL_LINES")
   [ "$ALL_ATTEMPTS" = "1" ] && pargs+=(--all_attempts)
   "$PY" -m naturenet.misc.launcher_progress "${pargs[@]}" || echo "WARNING: $sp progress snapshot failed"
+  # interim time-shift null test from the finished part files (final p values come from the merges)
+  "$PY" -m naturenet.misc.ma_null_interim --roots "$R/multiagent" "$R/multiagent_scales_kin" --K "$NULL_K" \
+    --out "$P/nulls" || echo "WARNING: $sp interim null summary failed"
 
   gargs=(-y "$GATHER_SPEC" --vars "SP=$sp" "R=$R" "S=$S" "STATE=$STATE" "P=$P" --out "$OUT_ROOT" --stamp "$STAMP"
          --split_mb "$SPLIT_MB" --max_file_mb "$MAX_FILE_MB")
@@ -58,5 +65,6 @@ for sp in $SPECIES; do
   [ "$DRY" = "1" ] && gargs+=(--dry_run)
   "$PY" -m naturenet.misc.gather_outputs "${gargs[@]}" || echo "WARNING: $sp gather failed"
   [ -f "$P/PROGRESS.md" ] && sed -n '1,40p' "$P/PROGRESS.md"
+  [ -f "$P/nulls/MA_NULLS.md" ] && cat "$P/nulls/MA_NULLS.md"
 done
 echo "done ($OUT_ROOT/*_multiagent_${STAMP})"

@@ -44,6 +44,12 @@ groups:
   - name: launcher                       # plans, status, markers and logs of the multi-agent state dirs
     roots: ["{STATE}", "{S}/ma_v2_screen.yaml", "{S}/ma_v2_full.yaml", "{S}/ma_v2_screen_{SP}.yaml",
             "{S}/ma_v2_full_{SP}.yaml", "{S}/ma_v2_downstream_{SP}.yaml", "{S}/ma_v2_downstream_{SP}",
-            "{S}/ma_v2_levels_{SP}_screen.yaml", "{S}/ma_v2_levels_{SP}_full.yaml", "{S}/ma_v2_levels_{SP}"]
+            "{S}/ma_v2_levels_{SP}_screen.yaml", "{S}/ma_v2_levels_{SP}_full.yaml", "{S}/ma_v2_levels_{SP}",
+            "{S}/ma_v2_nulls_{SP}.yaml", "{S}/ma_v2_nulls_{SP}", "{S}/ma_v2_nulls_{SP}.out",
+            "{S}/ma_v2_screen_{SP}_swirl_scales.yaml", "{S}/resume_whale_swirl_scales.out",
+            "{S}/ma_v2_hist_{SP}.yaml", "{S}/ma_v2_hist_{SP}.out"]
     include: ["*.yaml", "status.csv", "logs/*", "markers/*"]
+    exts: []
+  - name: ma_null_configs                # derived null-pass configs (run_ma_nulls_v2.sh) + their plan entries
+    roots: ["{S}/ma_v2_nulls_{SP}_cfg"]
     exts: []
