@@ -54,6 +54,11 @@ YAML (top-level or under habitat_tests:), see config/v2/drivers/<species>_habita
   scene_stats / lagged: see naturenet.drivers.lagged_env
   lags: {base: d0, channels: [...] (null = every lagged channel)}
   seasons: {groups: {name: [months]}, contrast: [a, b], channels: [...]}
+  step_filter: {name, drop_if_any: [...], keep_if_any: [...]}   optional (naturenet.drivers.step_filter): keep only the
+             steps whose decision fix and entered fix both pass, for features / lags / seasons (entered fix read
+             from the movement DataFrames) and the mode kinematics (series rows); lag_profiles is unfiltered.
+             Writes step_filter_report_<tool>.csv (series rows) and step_filter_design_<tool>.csv (tested
+             steps). Give the filtered run its own out_dir.
 
     python -m naturenet.drivers.habitat_tests -y config/v2/drivers/whales_habitat_tests.yaml --part features
 """
@@ -82,6 +87,20 @@ def load_series(series_dir):
     d = d[np.isfinite(d["latent"])].copy()
     d["latent"] = d["latent"].astype(int)
     return d
+
+
+def filter_series(series, spec, out, label):
+    """Keep the steps whose decision fix and entered fix both pass the step_filter (naturenet.drivers.step_filter)."""
+    from naturenet.drivers.step_filter import filter_report, keep_steps
+    kept = series[keep_steps(series, spec)].reset_index(drop=True)
+    rep = filter_report(series, kept, spec.get("name", "filter"), extra=dict(tool=label))
+    atomic_csv(rep, os.path.join(out, f"step_filter_report_{label}.csv"))
+    r = rep.iloc[0]
+    print(f"habitat_tests {label}: step_filter {r['filter']} kept {r['rows_after']}/{r['rows_before']} steps "
+          f"({100 * r['share_removed']:.1f}% removed), animals {r['animals_after']}/{r['animals_before']}")
+    if kept.empty:
+        raise ValueError(f"habitat_tests {label}: step_filter removed every step")
+    return kept
 
 
 def mode_kinematics(series):
@@ -162,6 +181,29 @@ class Design:
         self.steps = s
         self.animals = np.array(sorted(s["animal"].unique()))
         self.aidx = np.searchsorted(self.animals, s["animal"].to_numpy())
+
+    def apply_step_filter(self, fspec):
+        """Keep the steps whose decision fix (series row) and entered fix (movement DataFrame at tpos) both pass."""
+        from naturenet.drivers.step_filter import fix_mask
+        s = self.steps
+        dec = pd.DataFrame(dict(latitude=s["latitude"].to_numpy(float), longitude=s["longitude"].to_numpy(float),
+                                timestamp=s["timestamp"].to_numpy(), uid=s["animal"].astype(str).to_numpy()))
+        lat, lon, ts = np.full(len(s), np.nan), np.full(len(s), np.nan), np.empty(len(s), dtype="datetime64[ns]")
+        for (a, g), ix in s.groupby(["animal", "seg"]).indices.items():
+            df = self.dfs[a][g]
+            tp = s["tpos"].to_numpy()[ix]
+            lat[ix] = np.asarray(df["latitude"], float)[tp]
+            lon[ix] = np.asarray(df["longitude"], float)[tp]
+            ts[ix] = pd.to_datetime(df["timestamp"], utc=True).dt.tz_localize(None).to_numpy()[tp]
+        ent = pd.DataFrame(dict(latitude=lat, longitude=lon, timestamp=ts, uid=dec["uid"]))
+        keep = fix_mask(dec, fspec) & fix_mask(ent, fspec)
+        before = s
+        self.steps = s[keep].reset_index(drop=True)
+        if self.steps.empty:
+            raise ValueError("habitat_tests: step_filter removed every step")
+        self.animals = np.array(sorted(self.steps["animal"].unique()))
+        self.aidx = np.searchsorted(self.animals, self.steps["animal"].to_numpy())
+        return before, self.steps
 
     def source(self, kind):
         """(used dir, available dir, file suffix, channel json name) of a value source."""
@@ -763,8 +805,16 @@ def run(spec, parts=PARTS):
             print(f"habitat_tests: SKIP {label} (missing {tool['series_dir']})")
             continue
         series = load_series(tool["series_dir"])
+        if spec.get("step_filter"):
+            series = filter_series(series, spec["step_filter"], out, label)
         atomic_csv(mode_kinematics(series), os.path.join(out, f"mode_kinematics_{label}.csv"))
         design = Design(spec, series)
+        if spec.get("step_filter"):
+            from naturenet.drivers.step_filter import filter_report
+            b, a = design.apply_step_filter(spec["step_filter"])
+            rep = filter_report(b, a, spec["step_filter"].get("name", "filter"), uid_col="animal",
+                                extra=dict(tool=label, level="design_steps"))
+            atomic_csv(rep, os.path.join(out, f"step_filter_design_{label}.csv"))
         Wb = boot_weights(len(design.animals), n_boot, seed)
         summary["tools"].append(dict(label=label, n_steps=int(len(design.steps)), n_animals=int(len(design.animals))))
         print(f"habitat_tests {label}: {len(design.steps)} steps, {len(design.animals)} animals, m = {design.m}")

@@ -1,0 +1,222 @@
+# Whale reward analysis without migration (sensitivity to Nov-Dec and south-of-32 N fixes).
+# Launcher plan for sit_fuse.local_launcher; run from NatureNet/src (scripts/run_whale_migration_sensitivity.sh sets
+# everything up). CPU jobs set JAX to CPU; GPU jobs are the refits and the optional CV.
+#
+#   Arm A (filtered steps, same fitted rewards; CPU, minutes):
+#     cfg_proj -> proj_filtered      reward_env_projection with step_filter nov_dec | south32 | union, 2 tools
+#     cfg_hab  -> hab_filtered       habitat_tests (features, lags) + rule features with the same 3 filters
+#   Arm B (refit on masked sequences, union filter; GPU):
+#     mask                           mask_segments: Nov-Dec / south-of-32 N fixes -> invalid (-1) states, folds subset
+#     cfg_refit -> refit -> plot_refit   HIQL + kin K = 5 and SWIRL S-2 + kin K = 5 finals, then series
+#     cfg_refit_proj -> proj_refit   projection on the refits (union step_filter kept for the entered-fix edge)
+#     cfg_hab_refit -> hab_refit     habitat tests on the refit series
+#     cfg_cv -> cv_hiql, cv_swirl    OPTIONAL K = 5 CV on the masked data (not run unless selected; see the script)
+#   Compare: cmp_filtered (identity mode match), cmp_refit (step-overlap match vs the reference),
+#            cmp_refit_vs_filtered (refit vs Arm A union: reward change with the step set held fixed)
+#
+# Outputs under {NM}: configs/, projection/<tool>_<filter>/, habitat/<set>_<filter>/, masked/, folds/,
+#   refit/{hiql_kin,swirl_kin}/ (fits, plots/series_*, reward_env_projection*), cv/, compare/.
+# For another use case: change the vars, the tool cases (&tools) and the filters file; nothing below is whale-specific.
+launcher: {state_dir: /data/nlahaye/NatureNet/launcher/whale_no_migration, gpus: 8, cpus: 48, retries: 0}
+vars:
+  py: /home/nlahaye/SIT_FUSE/.pixi/envs/default/bin/python
+  C: naturenet/config/v2/swirl
+  D: naturenet/config/v2/drivers
+  F: naturenet/config/v2/sensitivity/whales_no_migration_filters.yaml
+  R: /data/nlahaye/NatureNet/Blue_Whale_v2
+  NM: /data/nlahaye/NatureNet/Blue_Whale_v2/sensitivity/no_migration
+  CFG: /data/nlahaye/NatureNet/Blue_Whale_v2/sensitivity/no_migration/configs
+  derive: /home/nlahaye/SIT_FUSE/.pixi/envs/default/bin/python -m naturenet.drivers.derive_yaml
+  df_run_uid: SWIRL_WHALE_1517
+
+tool_cases: &tools
+  - {tool: hiql, yml: whales_hiql_final_kin_k5.yaml, p: whales_reward_env_projection_hiql.yaml, sub: hiql_kin,
+     projsub: reward_env_projection, ser: series_hiavi_s1}
+  - {tool: swirl_s2, yml: whales_swirl_s2_final_kin_k5.yaml, p: whales_reward_env_projection_s2_kin.yaml,
+     sub: swirl_kin, projsub: reward_env_projection_s2, ser: series_linear_s2}
+hab_cases: &habs
+  - {hab: tests, base: whales_habitat_tests.yaml}
+  - {hab: rules, base: whales_habitat_rule_features.yaml}
+cpu_env: &cpu {JAX_PLATFORMS: cpu, NATURENET_JAX_PLATFORM: cpu}
+
+jobs:
+  # ------------------------------------------------------------------ Arm A: filtered steps, same rewards
+  - name: cfg_proj
+    cmd: >-
+      {derive} -i {C}/{p} -o {CFG}/proj_{tool}_{filt}.yaml
+      --set reward_env_projection.out_dir={NM}/projection/{tool}_{filt}/
+      --set-file reward_env_projection.step_filter={F}:{filt}
+    cases: *tools
+    grid: {filt: [nov_dec, south32, union]}
+    id_keys: [tool, filt]
+    cpus: 1
+    creates: ["{CFG}/proj_{tool}_{filt}.yaml"]
+  - name: proj_filtered
+    cmd: "{py} -m naturenet.models.irl.reward_env_projection -y {C}/{yml} -p {CFG}/proj_{tool}_{filt}.yaml --n_hidden 5"
+    cases: *tools
+    grid: {filt: [nov_dec, south32, union]}
+    id_keys: [tool, filt]
+    after: [cfg_proj]
+    cpus: 4
+    env: *cpu
+    creates: ["{NM}/projection/{tool}_{filt}/reward_projection_coefficients.csv",
+              "{NM}/projection/{tool}_{filt}/use_availability.csv"]
+  - name: cfg_hab
+    cmd: >-
+      {derive} -i {D}/{base} -o {CFG}/hab_{hab}_{filt}.yaml
+      --set habitat_tests.out_dir={NM}/habitat/{hab}_{filt}/
+      --set-file habitat_tests.step_filter={F}:{filt}
+    cases: *habs
+    grid: {filt: [nov_dec, south32, union]}
+    id_keys: [hab, filt]
+    cpus: 1
+    creates: ["{CFG}/hab_{hab}_{filt}.yaml"]
+  - name: hab_filtered
+    cmd: "{py} -m naturenet.drivers.habitat_tests -y {CFG}/hab_{hab}_{filt}.yaml --part {part}"
+    cases:
+      - {hab: tests, part: features}
+      - {hab: tests, part: lags}
+      - {hab: rules, part: features}
+    grid: {filt: [nov_dec, south32, union]}
+    id_keys: [hab, part, filt]
+    after: [{name: cfg_hab, on: [hab, filt]}]
+    cpus: 2
+    env: *cpu
+
+  # ------------------------------------------------------------------ Arm B: masked refit (union)
+  - name: mask
+    cmd: >-
+      {py} -m naturenet.environment.mask_segments -y {C}/whales_hiql_final_kin_k5.yaml -f {F} --key union
+      -o {NM}/masked/ --folds_in {R}/folds/folds_5_seed0.json --folds_out {NM}/folds/folds_5_seed0.json
+    cpus: 2
+    env: *cpu
+    creates: ["{NM}/masked/mask_done.json"]
+  - name: cfg_refit
+    cmd: >-
+      {derive} -i {C}/{yml} -o {CFG}/refit_{tool}.yaml
+      --set 'actions={NM}/masked/{df_run_uid}_*_actions.pkl'
+      --set out_dir={NM}/refit/{sub}/ --set plot_dir={NM}/refit/{sub}/plots/ --set folds_dir={NM}/folds/
+      --set plot_trajs=False --set plot_gifs=False --set overwrite=False
+    cases: *tools
+    id_keys: [tool]
+    cpus: 1
+    creates: ["{CFG}/refit_{tool}.yaml"]
+  - name: refit
+    cmd: >-
+      if [ {tool} = hiql ]; then {py} -m naturenet.models.irl.run_hiavi_kfold -y {CFG}/refit_{tool}.yaml --holdout;
+      else {py} -m naturenet.models.irl.run_swirl -y {CFG}/refit_{tool}.yaml; fi
+    cases: *tools
+    id_keys: [tool]
+    after: [cfg_refit, {name: mask, on: []}]
+    cpus: 6
+    gpu: 1
+  - name: plot_refit
+    cmd: >-
+      if [ {tool} = hiql ]; then {py} -m naturenet.models.irl.plot_hiavi -y {CFG}/refit_{tool}.yaml;
+      else {py} -m naturenet.models.irl.plot_swirl_new -y {CFG}/refit_{tool}.yaml; fi
+    cases: *tools
+    id_keys: [tool]
+    after: [refit]
+    cpus: 4
+    env: *cpu
+    creates: ["{NM}/refit/{sub}/plots/{ser}/*_time_series_pd.csv"]
+  - name: cfg_refit_proj
+    cmd: >-
+      {derive} -i {C}/{p} -o {CFG}/proj_refit_{tool}.yaml
+      --set reward_env_projection.out_dir={NM}/refit/{sub}/{projsub}/
+      --set-file reward_env_projection.step_filter={F}:union
+    cases: *tools
+    id_keys: [tool]
+    cpus: 1
+    creates: ["{CFG}/proj_refit_{tool}.yaml"]
+  - name: proj_refit
+    cmd: "{py} -m naturenet.models.irl.reward_env_projection -y {CFG}/refit_{tool}.yaml -p {CFG}/proj_refit_{tool}.yaml --n_hidden 5"
+    cases: *tools
+    id_keys: [tool]
+    after: [refit, cfg_refit_proj]
+    cpus: 4
+    env: *cpu
+    creates: ["{NM}/refit/{sub}/{projsub}/reward_projection_coefficients.csv"]
+  - name: cfg_hab_refit
+    cmd: >-
+      {derive} -i {D}/{base} -o {CFG}/hab_{hab}_refit_union.yaml
+      --set habitat_tests.out_dir={NM}/habitat/{hab}_refit_union/
+      --set habitat_tests.tools.0.series_dir={NM}/refit/hiql_kin/plots/series_hiavi_s1
+      --set habitat_tests.tools.1.series_dir={NM}/refit/swirl_kin/plots/series_linear_s2
+      --set habitat_tests.tools.2.series_dir={NM}/refit/swirl_kin/plots/series_linear_s1
+      --set-file habitat_tests.step_filter={F}:union
+    cases: *habs
+    id_keys: [hab]
+    cpus: 1
+    creates: ["{CFG}/hab_{hab}_refit_union.yaml"]
+  - name: hab_refit
+    cmd: "{py} -m naturenet.drivers.habitat_tests -y {CFG}/hab_{hab}_refit_union.yaml --part {part}"
+    cases:
+      - {hab: tests, part: features}
+      - {hab: tests, part: lags}
+      - {hab: rules, part: features}
+    id_keys: [hab, part]
+    after: [{name: cfg_hab_refit, on: [hab]}, {name: plot_refit, on: []}]
+    cpus: 2
+    env: *cpu
+
+  # ------------------------------------------------------------------ optional CV on the masked data (K = 5)
+  - name: cfg_cv
+    cmd: >-
+      {derive} -i {C}/{base} -o {CFG}/cv_{cv}.yaml
+      --set 'actions={NM}/masked/{df_run_uid}_*_actions.pkl'
+      --set out_dir={NM}/cv/{cv}/ --set plot_dir={NM}/cv/{cv}/plots/ --set folds_dir={NM}/folds/
+      --set min_latent=5 --set max_latent=5 --set num_runs=3
+    cases:
+      - {cv: hiavi_kin, base: whales_hiavi_kfold_kin.yaml}
+      - {cv: swirl_kin, base: whales_swirl_kfold_kin.yaml}
+    id_keys: [cv]
+    cpus: 1
+    creates: ["{CFG}/cv_{cv}.yaml"]
+  - name: cv_hiql
+    cmd: "{py} -m naturenet.models.irl.get_stats_hiavi -y {CFG}/cv_hiavi_kin.yaml --n_hidden 5 --run {run} --fold {fold}"
+    grid: {run: "range(3)", fold: "range(5)"}
+    after: [{name: cfg_cv, on: []}, {name: mask, on: []}]
+    cpus: 2
+    gpu: 0.5
+  - name: cv_swirl
+    cmd: "{py} -m naturenet.models.irl.get_stats -y {CFG}/cv_swirl_kin.yaml --n_hidden 5 --run {run} --fold {fold}"
+    grid: {run: "range(3)", fold: "range(5)"}
+    after: [{name: cfg_cv, on: []}, {name: mask, on: []}]
+    cpus: 4
+    gpu: 1
+
+  # ------------------------------------------------------------------ comparisons
+  - name: cmp_filtered
+    cmd: >-
+      {py} -m naturenet.drivers.compare_reward_projection --ref {R}/final/{sub}/{projsub}
+      --alt {NM}/projection/{tool}_{filt} -o {NM}/compare --label {tool}_{filt} --match identity
+    cases: *tools
+    grid: {filt: [nov_dec, south32, union]}
+    id_keys: [tool, filt]
+    after: [proj_filtered]
+    cpus: 1
+    env: *cpu
+    creates: ["{NM}/compare/sensitivity_summary_{tool}_{filt}.csv"]
+  - name: cmp_refit
+    cmd: >-
+      {py} -m naturenet.drivers.compare_reward_projection --ref {R}/final/{sub}/{projsub}
+      --alt {NM}/refit/{sub}/{projsub} -o {NM}/compare --label {tool}_refit_union --match steps
+      --ref_series {R}/final/{sub}/plots/{ser} --alt_series {NM}/refit/{sub}/plots/{ser}
+    cases: *tools
+    id_keys: [tool]
+    after: [proj_refit, plot_refit]
+    cpus: 1
+    env: *cpu
+    creates: ["{NM}/compare/sensitivity_summary_{tool}_refit_union.csv"]
+  - name: cmp_refit_vs_filtered
+    cmd: >-
+      {py} -m naturenet.drivers.compare_reward_projection --ref {NM}/projection/{tool}_union
+      --alt {NM}/refit/{sub}/{projsub} -o {NM}/compare --label {tool}_refit_vs_filtered_union --match steps
+      --ref_series {R}/final/{sub}/plots/{ser} --alt_series {NM}/refit/{sub}/plots/{ser}
+    cases: *tools
+    id_keys: [tool]
+    after: [proj_refit, plot_refit, {name: proj_filtered, on: [tool]}]
+    cpus: 1
+    env: *cpu
+    creates: ["{NM}/compare/sensitivity_summary_{tool}_refit_vs_filtered_union.csv"]

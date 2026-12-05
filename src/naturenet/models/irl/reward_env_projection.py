@@ -19,6 +19,11 @@ Analyses (written to <reward_env_projection.out_dir>)
   5. selection_ratios.csv                 per mode x state: used / available (Manly-type selection ratio).
   6. use_availability_by_group.csv        optional (month_groups: {wet: [5, ..., 10], dry: [11, ..., 4]}): use vs
      availability per mode within each month group (e.g. wet / dry season), same columns + group.
+  7. step_filter_report.csv               optional (step_filter: {name, drop_if_any: [...]}; naturenet.drivers.step_filter):
+     decoded fixes matching the filter are removed before every analysis, so state-use weights, transitions by mode
+     (steps into / out of a removed fix disappear), use vs availability and selection ratios use the kept steps
+     only; the rewards themselves are unchanged (refit on filtered sequences for that; see
+     naturenet.environment.mask_segments). Rows / animals / visited states before and after.
 
 Optional extra state profiles (extra_profiles: [{csv, index: state | cluster, variables: null,
 use_in_projection: False}]) are appended to the SIT-FUSE profiles, e.g. naturenet.drivers.habitat_tests
@@ -45,7 +50,8 @@ from naturenet.models.irl.swirl_track_series import build_track_series, load_rew
 DEFAULTS = dict(model="linear", order="s1", tag="", fold_tags=[], cluster_scale=1000, profile_index="cluster",
                 variables=None, weight_by_use=True, alphas=[0.01, 0.1, 1.0, 10.0, 100.0], n_boot=500, n_bins=5,
                 n_boot_animals=500, availability="uniform_actions", min_state_visits=1, seed=0,
-                splits=["train", "test"], out_subdir=None, extra_profiles=[], projection_variables=None, month_groups=None)
+                splits=["train", "test"], out_subdir=None, extra_profiles=[], projection_variables=None, month_groups=None,
+                step_filter=None)
 
 
 # ============================== MAPPING ===============================
@@ -362,6 +368,32 @@ def run(conf, R_state, P, names, series, T, out_dir, fold_rewards=None, extra=No
     return out
 
 
+def apply_step_filter(series, spec, out_dir, n_states):
+    """Drop decoded fixes matching spec from every animal's series; write step_filter_report.csv."""
+    from naturenet.drivers.step_filter import filter_report, fix_mask
+    before = pd.concat(series.values(), ignore_index=True) if series else pd.DataFrame()
+    out = {}
+    for k, df in series.items():
+        kept = df[fix_mask(df, spec)]
+        if len(kept):
+            out[k] = kept
+    after = pd.concat(out.values(), ignore_index=True) if out else before.iloc[:0]
+
+    def nstates(d):
+        return int(d["env"].dropna().nunique()) if len(d) else 0
+
+    rep = filter_report(before, after, spec.get("name", "filter"),
+                        extra=dict(states_before=nstates(before), states_after=nstates(after), n_states=n_states))
+    os.makedirs(out_dir, exist_ok=True)
+    rep.to_csv(os.path.join(out_dir, "step_filter_report.csv"), index=False)
+    r = rep.iloc[0]
+    print(f"step_filter {r['filter']}: {r['rows_after']}/{r['rows_before']} decoded fixes kept "
+          f"({100 * r['share_removed']:.1f}% removed), animals {r['animals_after']}/{r['animals_before']}")
+    if not out:
+        raise ValueError(f"step_filter {r['filter']} removed every decoded fix")
+    return out
+
+
 def plot_coefficients(coefs, out_png):
     import matplotlib
     matplotlib.use("Agg")
@@ -404,6 +436,8 @@ def main(path, proj_path=None, n_hidden=None):
     fold = {t: load_reward_model(yml, conf["model"], conf["order"], t).state_reward for t in conf["fold_tags"]}
     T = load_transition(yml, S)
     out_dir = conf.get("out_dir") or os.path.join(yml["out_dir"], conf.get("out_subdir") or "reward_env_projection")
+    if conf.get("step_filter"):
+        series = apply_step_filter(series, conf["step_filter"], out_dir, S)
     run(conf, rm.state_reward, P, names, series, T, out_dir, fold or None, extra_state_profiles(conf, S, mapper))
 
 

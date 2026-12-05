@@ -1,0 +1,19 @@
+# Step filters for the whale migration sensitivity (naturenet.drivers.step_filter syntax).
+# A fix is removed when any rule matches; a step is removed when its decision fix or entered fix is removed.
+#   nov_dec  - southward migration months
+#   south32  - fixes south of 32 N (Baja California / transit)
+#   union    - both (primary sensitivity; also used for the masked refits)
+# Used by: derive_yaml --set-file <key>.step_filter=<this file>:<filter>, mask_segments -f <this file> --key <filter>
+nov_dec:
+  name: nov_dec
+  drop_if_any:
+    - {months: [11, 12]}
+south32:
+  name: south32
+  drop_if_any:
+    - {lat_max: 32.0}
+union:
+  name: union
+  drop_if_any:
+    - {months: [11, 12]}
+    - {lat_max: 32.0}
