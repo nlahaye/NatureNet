@@ -10,7 +10,8 @@
 #     cfg_refit -> refit -> plot_refit   HIQL + kin K = 5 and SWIRL S-2 + kin K = 5 finals, then series
 #     cfg_refit_proj -> proj_refit   projection on the refits (union step_filter kept for the entered-fix edge)
 #     cfg_hab_refit -> hab_refit     habitat tests on the refit series
-#     cfg_cv -> cv_hiql, cv_swirl    OPTIONAL K = 5 CV on the masked data (not run unless selected; see the script)
+#     cfg_cv -> cv_hiql, cv_swirl_arhmm -> cv_swirl -> cv_ll   OPTIONAL K = 5 CV on the masked data (STAGE=cv)
+#   ami_null                       null AMI for the refit mode match (runs with the comparisons)
 #   Compare: cmp_filtered (identity mode match), cmp_refit (step-overlap match vs the reference),
 #            cmp_refit_vs_filtered (refit vs Arm A union: reward change with the step set held fixed)
 #
@@ -28,6 +29,7 @@ vars:
   CFG: /data/nlahaye/NatureNet/Blue_Whale_v2/sensitivity/no_migration/configs
   derive: /home/nlahaye/SIT_FUSE/.pixi/envs/default/bin/python -m naturenet.drivers.derive_yaml
   df_run_uid: SWIRL_WHALE_1517
+  LLY: naturenet/config/v2/sensitivity/whales_no_migration_ll_comparison.yaml
 
 tool_cases: &tools
   - {tool: hiql, yml: whales_hiql_final_kin_k5.yaml, p: whales_reward_env_projection_hiql.yaml, sub: hiql_kin,
@@ -179,12 +181,26 @@ jobs:
     after: [{name: cfg_cv, on: []}, {name: mask, on: []}]
     cpus: 2
     gpu: 0.5
-  - name: cv_swirl
+  # SWIRL CV is two stages per (run, fold): get_stats fits the kinematic ARHMM init (CPU), get_stats_2 fits
+  # SWIRL S-1 / S-2 from it (GPU) and writes the held-out LLs. (Before this fix only get_stats ran.)
+  - name: cv_swirl_arhmm
     cmd: "{py} -m naturenet.models.irl.get_stats -y {CFG}/cv_swirl_kin.yaml --n_hidden 5 --run {run} --fold {fold}"
     grid: {run: "range(3)", fold: "range(5)"}
     after: [{name: cfg_cv, on: []}, {name: mask, on: []}]
-    cpus: 4
+    cpus: 1
+    env: *cpu
+  - name: cv_swirl
+    cmd: "{py} -m naturenet.models.irl.get_stats_2 -y {CFG}/cv_swirl_kin.yaml --n_hidden 5 --run {run} --fold {fold}"
+    grid: {run: "range(3)", fold: "range(5)"}
+    after: [{name: cv_swirl_arhmm, on: [run, fold]}]
+    cpus: 2
     gpu: 1
+  # Held-out LL table: full-data K-fold runs vs the masked-data CV (skips entries not on disk yet).
+  - name: cv_ll
+    cmd: "{py} -m naturenet.models.irl.plot_ll_comparison -y {LLY}"
+    after: [{name: cv_swirl, on: []}, {name: cv_hiql, on: []}]
+    cpus: 1
+    env: *cpu
 
   # ------------------------------------------------------------------ comparisons
   - name: cmp_filtered
@@ -220,3 +236,15 @@ jobs:
     cpus: 1
     env: *cpu
     creates: ["{NM}/compare/sensitivity_summary_{tool}_refit_vs_filtered_union.csv"]
+  # Null AMI for the refit-vs-reference mode match: within-segment circular shift (keeps run lengths) and a
+  # full permutation (~0 by construction, a check).
+  - name: ami_null
+    cmd: >-
+      {py} -m naturenet.drivers.mode_ami_null --ref_series {R}/final/{sub}/plots/{ser}
+      --alt_series {NM}/refit/{sub}/plots/{ser} -o {NM}/compare --label {tool}_refit_union --n_perm 1000
+    cases: *tools
+    id_keys: [tool]
+    after: [{name: plot_refit, on: []}]
+    cpus: 1
+    env: *cpu
+    creates: ["{NM}/compare/ami_null_{tool}_refit_union.csv"]

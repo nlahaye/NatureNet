@@ -6,7 +6,8 @@
 #   bash scripts/run_whale_migration_sensitivity.sh            # Arm A + Arm B refits + comparisons (no CV)
 #   STAGE=A bash scripts/run_whale_migration_sensitivity.sh    # Arm A only (CPU, filtered steps, same rewards)
 #   STAGE=B bash scripts/run_whale_migration_sensitivity.sh    # Arm B only (mask, refit on GPU, projections, habitat)
-#   STAGE=cv bash scripts/run_whale_migration_sensitivity.sh   # optional K = 5 CV on the masked data
+#   STAGE=cv bash scripts/run_whale_migration_sensitivity.sh   # optional K = 5 CV on the masked data (HIQL + SWIRL, LL table)
+#   STAGE=compare bash scripts/run_whale_migration_sensitivity.sh  # comparisons + null AMI only
 #   STAGE=status bash scripts/run_whale_migration_sensitivity.sh
 #   DRY_RUN=1 ... prints the jobs without running them
 set -euo pipefail
@@ -50,9 +51,9 @@ done
 
 # ------------------------------------------------------------------ job selection
 A_JOBS="cfg_proj proj_filtered cfg_hab hab_filtered cmp_filtered"
-B_JOBS="mask cfg_refit refit plot_refit cfg_refit_proj proj_refit cfg_hab_refit hab_refit cmp_refit cmp_refit_vs_filtered"
-CV_JOBS="mask cfg_cv cv_hiql cv_swirl"
-CMP_JOBS="cmp_filtered cmp_refit cmp_refit_vs_filtered"
+B_JOBS="mask cfg_refit refit plot_refit cfg_refit_proj proj_refit cfg_hab_refit hab_refit cmp_refit cmp_refit_vs_filtered ami_null"
+CV_JOBS="mask cfg_cv cv_hiql cv_swirl_arhmm cv_swirl cv_ll"
+CMP_JOBS="cmp_filtered cmp_refit cmp_refit_vs_filtered ami_null"
 case "${STAGE}" in
   all)     ONLY="${A_JOBS} ${B_JOBS}" ;;
   A)       ONLY="${A_JOBS}" ;;

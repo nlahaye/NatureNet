@@ -1,0 +1,18 @@
+# Held-out LL: full-data K-fold runs vs K = 5 CV on the no-migration (masked) data.
+#   python -m naturenet.models.irl.plot_ll_comparison -y naturenet/config/v2/sensitivity/whales_no_migration_ll_comparison.yaml
+# The masked data drop 12% of steps, so full vs masked LLs are on different step sets: compare the method ranking
+# within each data set, not the absolute values across them. Entries not on disk yet are skipped with a warning.
+out_dir: "/data/nlahaye/NatureNet/Blue_Whale_v2/sensitivity/no_migration/cv/ll_comparison/"
+out_prefix: "whale_no_migration"
+title: "Blue whale held-out LL: full data vs no migration (K = 5)"
+ci: 0.95
+compare_k: 5
+reference: null            # folds differ between the two data sets, so no paired differences
+
+methods:
+  - {name: swirl_s1, alias: swirl_s1_kin, label: "SWIRL S-1 + kin (full)", yaml: "naturenet/config/v2/swirl/whales_swirl_kfold_kin.yaml", min_latent: 5, max_latent: 5, color: "#08306b"}
+  - {name: swirl_s2, alias: swirl_s2_kin, label: "SWIRL S-2 + kin (full)", yaml: "naturenet/config/v2/swirl/whales_swirl_kfold_kin.yaml", min_latent: 5, max_latent: 5, color: "#006d6f"}
+  - {name: hiavi, alias: hiavi_kin, label: "HIQL + kin (full)", yaml: "naturenet/config/v2/swirl/whales_hiavi_kfold_kin.yaml", min_latent: 5, max_latent: 5, color: "#3f007d"}
+  - {name: swirl_s1, alias: swirl_s1_kin_nm, label: "SWIRL S-1 + kin (no migration)", yaml: "/data/nlahaye/NatureNet/Blue_Whale_v2/sensitivity/no_migration/configs/cv_swirl_kin.yaml", color: "#6baed6"}
+  - {name: swirl_s2, alias: swirl_s2_kin_nm, label: "SWIRL S-2 + kin (no migration)", yaml: "/data/nlahaye/NatureNet/Blue_Whale_v2/sensitivity/no_migration/configs/cv_swirl_kin.yaml", color: "#41b6c4"}
+  - {name: hiavi, alias: hiavi_kin_nm, label: "HIQL + kin (no migration)", yaml: "/data/nlahaye/NatureNet/Blue_Whale_v2/sensitivity/no_migration/configs/cv_hiavi_kin.yaml", color: "#9e9ac8"}
