@@ -1,14 +1,33 @@
 # Changelog
 
-All notable changes to this project will be documented in this file. 
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [Unreleased]
 
-## [X.Y.Z] - 2022-MM-DD
+### Added
+- `naturenet.telemetry`: telemetry ingest (Movebank / CSV) with dataset manifests, capability flags and provenance;
+  audit (QC, timestep feasibility, grid-step diagnostics, coverage); cross-species overlap / encounters;
+  environment-product coverage with future-information flags (reads the eo-data-pull product manifest CSV);
+  pack / herd-grouped fold files in the `get_folds` format.
+- `naturenet.models.ssf`: choice-set tables, conditional logit (L2, offsets, SEs), iSSF candidate steps, lion
+  encounter context, grouped-CV choice benchmark with grouped bootstrap; `choice_sets` CLI for pre-built tables.
+- `naturenet.environment.terrestrial_env`: `epochs` (continuous multi-year layers, latest-before selection, gap
+  channels), `disturbance` (annual categorical rasters -> past-only window fractions and years-since), `roads`
+  (vector roads -> metric distance transform, distance / road-fraction channels; snapshot flag) stages; scenes are
+  rewritten when the channel list or cached inputs change; `env_coverage` `snapshot` kind, `select: latest_before`
+  and `future_information` override.
+- `naturenet.environment.terrestrial_env`: local rasters (DEM, MODIS NDVI / snow, LC100) -> past-only scenes on a
+  regular grid, scene index, env_meta and SIT-FUSE data block; stages gridded by channel x year.
+- `naturenet.environment.scene_stack` (historical_replay / past_only / issuance sampling) and `reptax_export`
+  (used / available patches and SIT-FUSE embeddings in the Rep_Taxonomy layout).
+- `naturenet.sim`: lattice forward simulator, numpy soft value iteration, SWIRL bundle loading with train-only
+  transitions, persistence / abstract / planned / clogit policies, scenarios, energy score / coverage / KS / occupancy
+  evaluation with grouped bootstrap, synthetic end-to-end test data.
 
-### Added 
+## [1.0.0] - 2026-12-12
 
-- 
--
--
+- Study configs (`config/v2`) and data moved to naturenet-marine-studies (directory symlink kept).
+- Unused one-off scripts and superseded experiments moved to naturenet-archive.
+- `read_yaml` from `naturenet.config_io` (no SIT-FUSE import needed); launcher imports from `local_launcher`; `naturenet.misc.launcher_progress` forwards to `local_launcher.progress`.
+- Kept: gather_{shark,whale}_env_input_fnames, build_ocean_mask, jitter_*, augment_via_jitter, merge_whale_years, all IRL modules that plan_jobs emits or config/v2 names.

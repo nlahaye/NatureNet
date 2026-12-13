@@ -1,0 +1,171 @@
+"""
+Grouped cross-validated choice-model benchmark.
+
+    python -m naturenet.models.ssf.run_choice_benchmark -y naturenet-terrestrial-studies/config/choice/washington_elk.yaml
+
+Config::
+
+    manifest: /data/.../washington_elk_manifest.json       # capabilities must include choice_sets
+    choices: null                    # default: manifest["choices"]
+    workflow: fit_choice_model       # or encounter_conditioned_choice (lion-zebra)
+    group_col: group_id              # CV unit (herd / pack / individual); falls back to uid
+    n_folds: 5
+    seed: 0
+    l2: 1.0e-3
+    offset_col: null                 # log_q for importance-corrected iSSF
+    standardize: true
+    models:                          # name -> feature list (+ optional context interactions)
+      null_movement: [sl, log_sl, cos_ta]
+      env:          [sl, log_sl, cos_ta, ndvi, slope]
+      env_context:  {features: [sl, log_sl, cos_ta, ndvi, slope], context: [winter], interact: [ndvi]}
+    baseline: null_movement
+    bootstrap: {n: 1000, seed: 0}
+    out_dir: /data/.../choice/washington_elk/benchmark
+
+Outputs: ``strata_scores.csv`` (per held-out stratum and model: log score, rank), ``coefficients.csv`` (full-data
+fit per model with SEs), ``benchmark_summary.json`` (mean log score, top-1, mean rank, log score gain vs baseline
+with a grouped-bootstrap 95% interval). Existing outputs are reused unless --force.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+
+import numpy as np
+import pandas as pd
+import yaml
+
+from naturenet.telemetry.provenance import code_versions, now_utc
+from naturenet.telemetry.schema import read_manifest_or_warn, require
+
+from . import clogit
+from .choice_sets import add_interactions, drop_incomplete_strata, standardize, validate
+
+
+def _model_spec(spec):
+    if isinstance(spec, dict):
+        return list(spec.get("features", [])), list(spec.get("context", [])), list(spec.get("interact", []))
+    return list(spec), [], []
+
+
+def group_folds(groups, n_folds, seed):
+    u = np.array(sorted(pd.unique(groups.astype(str))))
+    rng = np.random.default_rng(seed)
+    rng.shuffle(u)
+    n_folds = min(n_folds, len(u))
+    return [set(x) for x in np.array_split(u, n_folds)]
+
+
+def _design(df, spec):
+    feats, ctx, inter = _model_spec(spec)
+    df, new = add_interactions(df, inter, ctx) if (ctx and inter) else (df, [])
+    return df, feats + ctx + new
+
+
+def cross_validate(df, models, group_col, n_folds, seed, l2, offset_col, do_std):
+    g = df[group_col].astype(str)
+    folds = group_folds(g, n_folds, seed)
+    rows = []
+    for k, test_g in enumerate(folds):
+        te_m = g.isin(test_g)
+        tr, te = df[~te_m], df[te_m]
+        for name, spec in models.items():
+            feats, ctx, inter = _model_spec(spec)
+            base = feats + ctx
+            if do_std and base:
+                tr_s, st = standardize(tr, base)
+                te_s, _ = standardize(te, base, st)
+            else:
+                tr_s, te_s = tr, te
+            tr_d, cols = _design(tr_s, spec)
+            te_d, _ = _design(te_s, spec)
+            f = clogit.fit(tr_d, cols, l2=l2, offset_col=offset_col)
+            sc = clogit.score(te_d, f, offset_col=offset_col)
+            sc["model"], sc["fold"] = name, k
+            sc["group"] = te_d.drop_duplicates("stratum_id").set_index("stratum_id")[group_col].astype(str) \
+                .loc[sc["stratum_id"]].to_numpy()
+            rows.append(sc)
+    return pd.concat(rows, ignore_index=True)
+
+
+def grouped_bootstrap_gain(scores, model, baseline, n=1000, seed=0):
+    """Mean per-stratum log-score gain (model - baseline) with groups resampled with replacement."""
+    a = scores[scores["model"] == model].set_index("stratum_id")
+    b = scores[scores["model"] == baseline].set_index("stratum_id")
+    j = a.join(b[["logp"]], rsuffix="_base", how="inner")
+    j["gain"] = j["logp"] - j["logp_base"]
+    per = j.groupby("group")["gain"].agg(["sum", "size"])
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(per), size=(n, len(per)))
+    s, c = per["sum"].to_numpy()[idx].sum(1), per["size"].to_numpy()[idx].sum(1)
+    boot = s / c
+    return dict(gain=float(j["gain"].mean()), ci95=[float(np.quantile(boot, .025)), float(np.quantile(boot, .975))],
+                n_groups=int(len(per)), n_strata=int(len(j)))
+
+
+def run(cfg, force=False):
+    od = cfg["out_dir"]
+    os.makedirs(od, exist_ok=True)
+    sp = os.path.join(od, "benchmark_summary.json")
+    if os.path.exists(sp) and not force:
+        print(f"benchmark exists ({sp})")
+        return json.load(open(sp))
+    man = read_manifest_or_warn(cfg.get("manifest"), "choice benchmark")
+    if man is None:
+        return None
+    require(man, cfg.get("workflow", "fit_choice_model"))
+    df = pd.read_csv(cfg.get("choices") or man["choices"])
+    models = cfg["models"]
+    allf = sorted({c for s in models.values() for c in sum(_model_spec(s)[:2], [])})
+    df = drop_incomplete_strata(df, allf)
+    validate(df, allf)
+    gcol = cfg.get("group_col", "group_id")
+    if gcol not in df or df[gcol].isna().all():
+        print(f"WARNING: {gcol} missing; using uid for grouped CV")
+        gcol = "uid"
+    l2, off = float(cfg.get("l2", 1e-3)), cfg.get("offset_col")
+    sc_path = os.path.join(od, "strata_scores.csv")
+    if os.path.exists(sc_path) and not force:
+        scores = pd.read_csv(sc_path)
+    else:
+        scores = cross_validate(df, models, gcol, int(cfg.get("n_folds", 5)), int(cfg.get("seed", 0)), l2, off,
+                                bool(cfg.get("standardize", True)))
+        scores.to_csv(sc_path, index=False)
+    coefs = []
+    for name, spec in models.items():
+        feats, ctx, _ = _model_spec(spec)
+        d = standardize(df, feats + ctx)[0] if cfg.get("standardize", True) and (feats + ctx) else df
+        d, cols = _design(d, spec)
+        f = clogit.fit(d, cols, l2=l2, offset_col=off)
+        coefs += [dict(model=name, feature=c, beta=b, se=s) for c, b, s in zip(cols, f.beta, f.se)]
+    pd.DataFrame(coefs).to_csv(os.path.join(od, "coefficients.csv"), index=False)
+    summ = dict(models={}, group_col=gcol, created=now_utc(), code_versions=code_versions())
+    for name in models:
+        s = scores[scores["model"] == name]
+        summ["models"][name] = dict(mean_logp=float(s["logp"].mean()), top1=float((s["rank"] == 1).mean()),
+                                    mean_rank=float(s["rank"].mean()),
+                                    chance_logp=float((-np.log(s["n_alt"])).mean()))
+    base = cfg.get("baseline")
+    bs = cfg.get("bootstrap", {})
+    if base in models:
+        for name in models:
+            if name != base:
+                summ["models"][name]["vs_" + base] = grouped_bootstrap_gain(scores, name, base, int(bs.get("n", 1000)),
+                                                                           int(bs.get("seed", 0)))
+    with open(sp, "w") as f:
+        json.dump(summ, f, indent=1)
+    return summ
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("-y", "--yaml", required=True)
+    ap.add_argument("--force", action="store_true")
+    a = ap.parse_args(argv)
+    with open(a.yaml) as f:
+        run(yaml.safe_load(f), force=a.force)
+
+
+if __name__ == "__main__":
+    main()
