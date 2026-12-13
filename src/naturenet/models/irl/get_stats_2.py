@@ -13,9 +13,7 @@ import argparse
 from naturenet.models.irl.run_swirl_kfold import prepare_data, run_swirl_final, run_swirl_init
 from naturenet.models.irl.swirl_data import iter_loop_configs, load_swirl_dataset
 
-from sit_fuse.utils import read_yaml
-
-
+from naturenet.config_io import read_yaml
 def loop_swirl(yml_conf, args):
     data = load_swirl_dataset(yml_conf, allow_variable=True)
     data = prepare_data(yml_conf, data)

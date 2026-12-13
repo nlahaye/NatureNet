@@ -11,9 +11,7 @@ from naturenet.models.irl.run_swirl_nn_kfold import prepare_nn_data
 from naturenet.models.irl.get_stats_nn import parse_args
 from naturenet.models.irl.swirl_data import as_list, iter_loop_configs, load_swirl_dataset
 
-from sit_fuse.utils import read_yaml
-
-
+from naturenet.config_io import read_yaml
 def loop_swirl(yml_conf, args):
     if int(yml_conf["n_states"]) in [int(s) for s in as_list(yml_conf.get("skip_n_states"))]:
         print("n_states", yml_conf["n_states"], "is in skip_n_states; nothing to do")

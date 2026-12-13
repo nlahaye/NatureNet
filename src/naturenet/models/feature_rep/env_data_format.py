@@ -46,8 +46,7 @@ import pandas as pd
 import zarr
 from osgeo import gdal
 
-from sit_fuse.utils import read_yaml
-
+from naturenet.config_io import read_yaml
 AUG_RE = re.compile(r"__aug\d+")
 
 

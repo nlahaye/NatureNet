@@ -6,7 +6,7 @@ import pandas as pd
 import rasterio
 from rasterio.warp import transform as warp_transform
 
-from sit_fuse.utils import read_yaml
+from naturenet.config_io import read_yaml
 from naturenet.environment.jitter_from_argos import (
     apply_gps_ellipse,
     meters_to_degree_offsets,

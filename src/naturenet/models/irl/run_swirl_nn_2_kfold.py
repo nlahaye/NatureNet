@@ -14,9 +14,7 @@ from naturenet.models.irl.run_arhmm_kfold_nn import run_arhmm
 from naturenet.models.irl.run_swirl_nn_kfold import run_swirl_nn_kfold
 from naturenet.models.irl.swirl_data import load_swirl_dataset
 
-from sit_fuse.utils import read_yaml
-
-
+from naturenet.config_io import read_yaml
 def run_swirl_nn(yml_conf, data=None, folds_to_run=None):
     """S-2 NN K-fold (name kept for get_stats_3_s2.py)."""
     run_swirl_nn_kfold(yml_conf, "s2", data, folds_to_run)

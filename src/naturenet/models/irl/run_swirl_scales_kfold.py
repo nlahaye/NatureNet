@@ -54,8 +54,7 @@ from naturenet.models.irl.hiavi_model import HIAVI
 from naturenet.models.irl.run_hiavi_kfold import _seed, hiavi_settings
 from naturenet.models.irl.parallel import update_csv
 
-from sit_fuse.utils import read_yaml
-
+from naturenet.config_io import read_yaml
 LATENT_KEYS = ("switch_history", "durations", "hierarchy")
 SHARED_KEYS = ("reward_param", "reward_l2", "context_min_count", "context_source", "context_t_support",
                "reward_optimizer", "reward_tol", "emission", "transition_input", "hiql")

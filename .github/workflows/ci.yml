@@ -1,0 +1,23 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: NatureNet}
+      - uses: actions/checkout@v4
+        with: {repository: nlahaye/local-launcher, path: local-launcher}
+      - uses: actions/checkout@v4
+        with: {repository: nlahaye/naturenet-marine-studies, path: naturenet-marine-studies}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - name: syntax / undefined names
+        run: pip install ruff && ruff check --select E9,F63,F7,F82 --no-fix NatureNet
+
+      - name: launcher shim test + byte-compile
+        run: |
+          pip install pyyaml pytest -e local-launcher
+          python -m compileall -q NatureNet/src
+          PYTHONPATH=NatureNet/src python -m pytest -q NatureNet/src/naturenet/misc/test_launcher_progress_shim.py
+

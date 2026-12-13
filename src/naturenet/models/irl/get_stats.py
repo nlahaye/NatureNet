@@ -17,9 +17,7 @@ import argparse
 from naturenet.models.irl.run_arhmm_kfold import run_arhmm
 from naturenet.models.irl.swirl_data import iter_loop_configs, load_swirl_dataset
 
-from sit_fuse.utils import read_yaml
-
-
+from naturenet.config_io import read_yaml
 def pseudo_variant(yml_conf, pseudo_count=None, pseudo_support=None):
     """Copy of yml_conf for one pseudo-count variant (run_uid suffixed); unchanged if both are None."""
     if pseudo_count is None and pseudo_support is None:

@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.pixi/
+pixi.lock.bak
+.env
+*.log
+.DS_Store
+# run outputs never belong in git
+launcher_state/
+*.done
+*.failed

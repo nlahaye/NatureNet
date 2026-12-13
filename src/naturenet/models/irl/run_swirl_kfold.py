@@ -40,8 +40,7 @@ from naturenet.models.irl.kinematics import (
 )
 from naturenet.models.irl.swirl_ext import em_train_ext, params_to_save, swirl_eval
 
-from sit_fuse.utils import read_yaml
-
+from naturenet.config_io import read_yaml
 from naturenet.models.irl.jax_precision import configure as _configure_precision
 _configure_precision()   # float64 unless NATURENET_JAX_X64=0 (jax_precision.py)
 _platform = os.environ.get("NATURENET_JAX_PLATFORM", "gpu")

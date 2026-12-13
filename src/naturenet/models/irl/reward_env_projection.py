@@ -416,7 +416,7 @@ def plot_coefficients(coefs, out_png):
 
 def main(path, proj_path=None, n_hidden=None):
     """path: the yml of the final SWIRL / HIAVI run; proj_path: optional yml with the reward_env_projection block."""
-    from sit_fuse.utils import read_yaml
+    from naturenet.config_io import read_yaml
     yml = read_yaml(path)
     if n_hidden is not None:
         yml["n_hidden"] = yml["n_hidden_init"] = int(n_hidden)

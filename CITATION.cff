@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "NatureNet"
+abstract: "Movement-ecology modelling: environment pipelines, IRL / SWIRL / HIAVI."
+authors:
+  - family-names: LaHaye
+    given-names: Nicholas
+repository-code: "https://github.com/nlahaye/NatureNet"
+license: Apache-2.0
+version: "1.0.0"
+date-released: "2026-12-12"

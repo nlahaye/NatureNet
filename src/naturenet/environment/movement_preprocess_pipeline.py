@@ -4,7 +4,7 @@ import argparse
 import pickle
 import sparse
 import pandas as pd
-from sit_fuse.utils import read_yaml
+from naturenet.config_io import read_yaml
 import numpy as np
 
 from naturenet.environment.grid_utils import Grid, compute_transition_probabilities, split_movement_streams,\
