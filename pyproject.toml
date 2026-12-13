@@ -1,0 +1,23 @@
+[project]
+name = "naturenet"
+version = "1.0.0"
+description = "Movement-ecology modelling: environment pipelines, IRL / SWIRL / HIAVI"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+dependencies = ["local-launcher>=1.0", "pyyaml", "numpy", "scipy", "pandas"]
+
+[project.optional-dependencies]
+env = ["xarray", "zarr<3", "rasterio", "copernicusmarine>=2.1", "sparse", "numcodecs", "h5netcdf"]
+irl = ["jax", "optax", "flax", "ssm @ git+https://github.com/nlahaye/ssm@master"]
+test = ["pytest"]
+
+[project.urls]
+Repository = "https://github.com/nlahaye/NatureNet"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
