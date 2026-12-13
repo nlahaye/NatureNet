@@ -14,8 +14,7 @@ import os
 
 import argparse
 
-from sit_fuse.utils import read_yaml
-
+from naturenet.config_io import read_yaml
 from naturenet.models.irl.swirl_data import align_data, as_list, get_folds, holdout_split, load_swirl_dataset, step_mask
 
 

@@ -39,8 +39,7 @@ from naturenet.models.irl.run_swirl_kfold import (
 from naturenet.models.irl.swirl_training import set_mstep_options
 from naturenet.models.irl.swirl_data import align_data, holdout_split, load_swirl_dataset, step_mask
 
-from sit_fuse.utils import read_yaml
-
+from naturenet.config_io import read_yaml
 FINAL = "final"   # ARHMM file tag (_KF_final)
 
 

@@ -33,8 +33,7 @@ import argparse
 from ssm.swirl import ARHMMs
 from ssm.observations import ARCategoricalObservations
 
-from sit_fuse.utils import read_yaml
-
+from naturenet.config_io import read_yaml
 from naturenet.models.irl.swirl_data import align_data, as_list, get_folds, load_swirl_dataset, step_mask, subsample_fold
 from naturenet.models.irl.parallel import jobs_from
 from naturenet.models.irl.kinematics import KinFeatures, KinematicEmissions, cached_kinematics, kin_conf, pooled

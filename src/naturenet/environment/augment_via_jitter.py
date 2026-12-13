@@ -3,8 +3,7 @@ import pandas as pd
 import numpy as np
 import argparse
 
-from sit_fuse.utils import read_yaml
-
+from naturenet.config_io import read_yaml
 from naturenet.environment.grid_utils import combine_errs_and_paths, streamline_columns
 from naturenet.environment.jitter_from_argos import augment_argos_tracks
  

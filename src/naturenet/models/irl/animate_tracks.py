@@ -113,7 +113,7 @@ COLS = ["uid", "timestamp", "latitude", "longitude", "latent"]
 
 def read_conf(path):
     try:
-        from sit_fuse.utils import read_yaml
+        from naturenet.config_io import read_yaml
         return read_yaml(path)
     except ImportError:
         import yaml

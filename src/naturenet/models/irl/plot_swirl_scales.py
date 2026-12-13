@@ -28,9 +28,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 from naturenet.models.irl import swirl_scales as sc
 
-from sit_fuse.utils import read_yaml
-
-
+from naturenet.config_io import read_yaml
 def _se(x):
     x = np.asarray(x, float)
     return float(np.std(x, ddof=1) / np.sqrt(len(x))) if len(x) > 1 else np.nan

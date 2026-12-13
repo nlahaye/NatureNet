@@ -42,7 +42,7 @@ OPEN = ("todo", "failed", "stale", "blocked", "running")
 
 # ----------------------------------------------------------------------------- progress
 def job_status(plan_path, levels=()):
-    from sit_fuse.local_launcher import load_plan
+    from local_launcher.launcher import load_plan
     st, jobs = load_plan(plan_path)
     sd = st["state_dir"]
     stat = {}

@@ -9,9 +9,7 @@ import argparse
 from naturenet.models.irl.run_hiavi_kfold import prepare_hiavi_data, run_hiavi_final, run_hiavi_kfold
 from naturenet.models.irl.swirl_data import iter_loop_configs, load_swirl_dataset
 
-from sit_fuse.utils import read_yaml
-
-
+from naturenet.config_io import read_yaml
 def parse_args():  # same flags as get_stats_nn.py (not imported: that module pulls in JAX)
     parser = argparse.ArgumentParser()
     parser.add_argument("-y", "--yaml", help="YAML file for fusion info.")

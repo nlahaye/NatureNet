@@ -10,9 +10,7 @@ import argparse
 from naturenet.models.irl.run_arhmm_kfold_nn import run_arhmm
 from naturenet.models.irl.swirl_data import iter_loop_configs, load_swirl_dataset
 
-from sit_fuse.utils import read_yaml
-
-
+from naturenet.config_io import read_yaml
 def loop_arhmm(yml_conf, args):
     data = load_swirl_dataset(yml_conf, allow_variable=True)
     for conf in iter_loop_configs(yml_conf, n_hidden=args.n_hidden, run=args.run):

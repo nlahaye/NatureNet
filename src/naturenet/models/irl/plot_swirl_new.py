@@ -263,8 +263,7 @@ def run_plots(yml_conf):
 
 
 if __name__ == '__main__':
-    from sit_fuse.utils import read_yaml
-
+    from naturenet.config_io import read_yaml
     parser = argparse.ArgumentParser()
     parser.add_argument("-y", "--yaml", help="YAML file for fusion info.")
     args = parser.parse_args()

@@ -360,7 +360,7 @@ def run(files, out_dir, exclude=(), categorical=(), cfg=CONFIG, pair_filter=(), 
 
 def _read_yaml(path):
     try:
-        from sit_fuse.utils import read_yaml
+        from naturenet.config_io import read_yaml
         return read_yaml(path)
     except ImportError:
         import yaml

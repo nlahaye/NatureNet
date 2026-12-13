@@ -24,7 +24,7 @@ from naturenet.drivers.common import atomic_csv, atomic_json
 
 
 def _load_plan(path):
-    from sit_fuse.local_launcher import load_plan
+    from local_launcher.launcher import load_plan
     return load_plan(path)
 
 
