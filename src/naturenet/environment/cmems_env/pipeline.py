@@ -64,7 +64,10 @@ def track_days(cfg):
     days = []
     for tr in cfg["time"].get("tracks", []):
         cols = [tr.get("time_col", "timestamp"), tr.get("lon_col", "longitude"), tr.get("lat_col", "latitude")]
-        df = pd.read_csv(tr["path"], usecols=cols)
+        if not os.path.exists(os.path.expanduser(str(tr["path"]))):
+            log.warning("track file %s not found; its days are not added", tr["path"])
+            continue
+        df = pd.read_csv(os.path.expanduser(str(tr["path"])), usecols=cols)
         t = pd.to_datetime(df[cols[0]], utc=True, errors="coerce")
         ok = t.notna() & df[cols[1]].between(b[0], b[1]) & df[cols[2]].between(b[2], b[3])
         days.append(pd.DatetimeIndex(t[ok].dt.tz_localize(None).dt.floor("D").unique()))

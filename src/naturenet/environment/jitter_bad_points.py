@@ -6,7 +6,7 @@ import pandas as pd
 import rasterio
 from rasterio.warp import transform as warp_transform
 
-from sit_fuse.utils import read_yaml
+from naturenet.config_io import read_yaml
 from naturenet.environment.jitter_from_argos import (
     apply_gps_ellipse,
     meters_to_degree_offsets,
@@ -123,8 +123,8 @@ def jitter_path_off_land(
             group_df = group_df.assign(_t=t_parsed).sort_values("_t", kind="stable").drop(columns="_t")
             group_df = group_df.copy()
 
-            lon = pd.to_numeric(group_df[lon_col], errors="coerce").to_numpy(dtype=float)
-            lat = pd.to_numeric(group_df[lat_col], errors="coerce").to_numpy(dtype=float)
+            lon = pd.to_numeric(group_df[lon_col], errors="coerce").to_numpy(dtype=float, copy=True)
+            lat = pd.to_numeric(group_df[lat_col], errors="coerce").to_numpy(dtype=float, copy=True)
             status = np.zeros(len(group_df), dtype=int)
 
             land = ~is_water(lon, lat)
