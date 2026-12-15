@@ -116,7 +116,16 @@ def run(cfg, force=False):
         return None
     require(man, cfg.get("workflow", "fit_choice_model"))
     df = pd.read_csv(cfg.get("choices") or man["choices"])
-    models = cfg["models"]
+    models = {}
+    for name, spec in cfg["models"].items():   # warn and skip models whose columns the table does not have
+        miss = [c for c in sum(_model_spec(spec)[:2], []) if c not in df.columns]
+        if miss:
+            print(f"WARNING: model {name!r} skipped: choice table lacks {miss} (see dropped_columns in the manifest)")
+        else:
+            models[name] = spec
+    if not models:
+        print("WARNING: no model can be fitted with the columns in the choice table; nothing written")
+        return None
     allf = sorted({c for s in models.values() for c in sum(_model_spec(s)[:2], [])})
     df = drop_incomplete_strata(df, allf)
     validate(df, allf)
