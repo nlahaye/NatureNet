@@ -90,6 +90,35 @@ def _truthy_int(x):
     return m.astype(int)
 
 
+def _norm(name):
+    """Header key ignoring case, spaces and punctuation: 'Tactic.Cont', 'tactic_cont' -> 'tacticcont'."""
+    return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+
+def rename_columns(d, mapping):
+    """Rename with ``mapping`` (source -> target); a source matches exactly or, failing that, ignoring case, spaces
+    and punctuation (R / Excel exports turn 'Step Length' into 'Step.Length', headers get quoted or re-cased)."""
+    mapping = dict(mapping or {})
+    loose = {_norm(k): v for k, v in mapping.items()}
+    ren = {}
+    for c in d.columns:
+        if c in mapping:
+            ren[c] = mapping[c]
+        elif _norm(c) in loose and loose[_norm(c)] not in d.columns:
+            ren[c] = loose[_norm(c)]
+    return d.rename(columns=ren)
+
+
+def _recode(x, m):
+    """Map values with ``m``, matching keys exactly, then stripped, then case-insensitively; warn on leftovers."""
+    low = {str(k).strip().lower(): v for k, v in m.items()}
+    y = x.map(lambda v: m[v] if v in m else m.get(str(v).strip(), low.get(str(v).strip().lower(), v)))
+    left = sorted({str(v) for v in y.dropna().unique()} - {str(v) for v in m.values()})
+    if left and pd.to_numeric(pd.Series(left), errors="coerce").isna().any():
+        print(f"WARNING: {x.name}: values not in recode map (become missing): {left[:10]}")
+    return y
+
+
 def source_entries(cfg):
     """[(path, tag, file_context)] from ``path`` (one file) or ``paths`` (strings / globs or
     {path, tag, context: {col: value}} dicts). Missing files warn and are skipped."""
@@ -136,7 +165,7 @@ def load_choice_table(cfg):
     for path, tag, fctx in source_entries(cfg):
         d = _read(path, cfg.get("read"))
         d.columns = [str(c).strip() for c in d.columns]
-        d = d.rename(columns=cfg.get("columns", {}))
+        d = rename_columns(d, cfg.get("columns", {}))
         for c in REQUIRED[::2]:
             if c not in d.columns:
                 raise ValueError(f"{path}: no {c!r} column after renaming (columns: {list(d.columns)[:20]})")
@@ -146,13 +175,13 @@ def load_choice_table(cfg):
         for k, v in fctx.items():
             d[k] = v
         parts.append(d)
-        used.append(path)
+        used.append((path, list(d.columns)))
     if not parts:
         return None
     df = pd.concat(parts, ignore_index=True, sort=False)
     for col, m in (cfg.get("recode") or {}).items():
         if col in df.columns:
-            df[col] = df[col].map(lambda v, m=m: m.get(v, m.get(str(v).strip(), v)))
+            df[col] = _recode(df[col], m)
     df["chosen"] = _truthy_int(df["chosen"])
     if "alt_id" not in df.columns:
         # used alternative first, so alt_id 0 = observed as for tables built from tracks
@@ -162,7 +191,19 @@ def load_choice_table(cfg):
         if c not in df.columns:
             df[c] = pd.NA
     df["dataset_id"] = cfg["dataset_id"]
-    feats = list(cfg.get("features", [])) + list(cfg.get("context", []))
+    features, context = list(cfg.get("features", [])), list(cfg.get("context", []))
+    dropped = []
+    for path, cols in used:             # a column missing from any file would leave NaNs -> every stratum dropped
+        miss = [f for f in features + context if f not in cols]
+        if miss:
+            print(f"WARNING: {os.path.basename(path)}: no column for {miss} after renaming; dropping them. "
+                  f"Columns in the file: {cols}. Map the right header under `columns:` to keep them.")
+            dropped += [f for f in miss if f not in dropped]
+    features = [f for f in features if f not in dropped]
+    context = [f for f in context if f not in dropped]
+    if not features:
+        raise ValueError(f"{cfg['dataset_id']}: none of the configured features are present")
+    feats = features + context
     for f in feats:
         if f in df.columns:
             df[f] = pd.to_numeric(df[f], errors="coerce")
@@ -173,8 +214,8 @@ def load_choice_table(cfg):
     df.to_csv(out, index=False)
     caps = dict(dict(choice_sets=True), **cfg.get("capabilities", {}))
     write_manifest(os.path.join(cfg["out_dir"], f"{cfg['dataset_id']}_manifest.json"),
-                   dict(dataset_id=cfg["dataset_id"], choices=out, source_files=[file_record(p) for p in used],
-                        features=cfg.get("features", []), context=cfg.get("context", []), capabilities=caps,
+                   dict(dataset_id=cfg["dataset_id"], choices=out, source_files=[file_record(p) for p, _ in used],
+                        features=features, context=context, dropped_columns=dropped, capabilities=caps,
                         citation=cfg.get("citation", {}), created=now_utc(), code_versions=code_versions()))
     return df
 
