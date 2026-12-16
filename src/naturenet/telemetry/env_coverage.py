@@ -59,6 +59,51 @@ def load_product_manifests(paths):
     d = pd.concat(frames, ignore_index=True)
     for c in ("time_start", "time_end"):  # mixed 'Z' (earthaccess) and naive dates -> naive UTC
         d[c] = pd.to_datetime(d[c], errors="coerce", utc=True, format="mixed").dt.tz_convert(None)
+    # A date-only time_end (AppEEARS / file-name dates: 2005-03-17 00:00) means "through the end of that day";
+    # taken literally, every fix after midnight of the last day would count as uncovered.
+    te = d["time_end"]
+    date_only = te.notna() & (te == te.dt.normalize())
+    d.loc[date_only, "time_end"] = te[date_only] + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+    return fill_missing_bbox(d)
+
+
+def vector_bbox(path):
+    """(lon_min, lon_max, lat_min, lat_max) of a vector file (all layers), in EPSG:4326; Nones when unreadable."""
+    try:
+        import pyogrio
+        from pyproj import CRS, Transformer
+        boxes = []
+        for name, _ in pyogrio.list_layers(path):
+            info = pyogrio.read_info(path, layer=name)
+            b = info.get("total_bounds")
+            if b is None or not np.all(np.isfinite(b)):
+                continue
+            crs = CRS.from_user_input(info["crs"]) if info.get("crs") else CRS.from_epsg(4326)
+            if not crs.is_geographic:
+                tr = Transformer.from_crs(crs, 4326, always_xy=True)
+                b = tr.transform_bounds(*b, densify_pts=21)
+            boxes.append(b)
+        if not boxes:
+            return None, None, None, None
+        b = np.array(boxes, float)
+        return float(b[:, 0].min()), float(b[:, 2].max()), float(b[:, 1].min()), float(b[:, 3].max())
+    except Exception as ex:  # noqa: BLE001 - pyogrio missing / not a vector file
+        print(f"WARNING: no bounding box for {path} ({type(ex).__name__}: {ex})")
+        return None, None, None, None
+
+
+VECTOR_EXT = (".gpkg", ".shp", ".geojson", ".json", ".gdb", ".fgb")
+
+
+def fill_missing_bbox(d):
+    """Vector granules (e.g. NRN road GeoPackages) have no bbox in the product manifest: read it from the file."""
+    miss = d[["lon_min", "lon_max", "lat_min", "lat_max"]].isna().any(axis=1)
+    for i in d.index[miss]:
+        p = str(d.at[i, "path"])
+        if p.lower().endswith(VECTOR_EXT) and os.path.exists(p):
+            b = vector_bbox(p)
+            if b[0] is not None:
+                d.loc[i, ["lon_min", "lon_max", "lat_min", "lat_max"]] = b
     return d
 
 

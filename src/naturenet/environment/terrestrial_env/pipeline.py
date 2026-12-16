@@ -25,10 +25,14 @@ Config::
              qa_good: [0, 1], scale: 1.0e-4, valid_range: [-2000, 10000], window_days: 16, max_age_days: 32}
       snow: {paths: /data/.../appeears/MOD10A1*_NDSI_Snow_Cover_doy*.tif, scale: 0.01, valid_range: [0, 100],
              window_days: 1, max_age_days: 8}
-    landcover:
-      paths: {2015: /data/.../PROBAV_LC100_global_v3.0.1_2015-base_Discrete-Classification-map_EPSG-4326.tif, ...}
-      classes: {forest: [111, 112, 113, 114, 115, 116, 121, 122, 123, 124, 125, 126], shrub: [20], herb: [30],
-                moss: [100], bare: [60], snow_ice: [70], water: [80, 200], wetland: [90], urban: [50], crop: [40]}
+    landcover:                                  # annual categorical map -> per-cell class fractions
+      product: MCD12Q1.061_LC_Type1             # cache key: work/landcover/<product>/lc_<year>.npz
+      paths: /data/.../appeears/landcover/MCD12Q1.061_LC_Type1_doy{year}001_aid*.tif   # {year} template / glob
+      years: [2001, 2016]                       # (or paths: {2015: /data/.../LC100_2015.tif, ...})
+      nodata: [255]                             # fractions over valid pixels only
+      select: nearest                           # nearest (default) | latest_before; gap -> lc_epoch_gap_years
+      classes: {forest: [1, 2, 3, 4, 5, 8, 9], shrub: [6, 7], herb: [10], wetland: [11], crop: [12, 14],
+                urban: [13], snow_ice: [15], bare: [16], water: [17]}
     epochs:                                     # continuous multi-year layers (human footprint)
       built_s: {paths: {2000: [/data/.../GHS_BUILT_S_E2000_*_R4_C7.tif, ...], 2005: [...], ...},
                 value: area_m2, valid_range: [0, 10000], note: "GHSL built-up surface (m2 per cell) -> fraction"}
@@ -288,38 +292,75 @@ def build_dynamic(cfg, channel=None, year=None, force=False):
 
 
 # ------------------------------------------------------------------------------------------------ land cover
+def _lc_dir(cfg):
+    """Cache dir for land-cover fractions: work/landcover/<product>/ (flat work/landcover/ when no product is set, the
+    legacy layout). Keying by product keeps e.g. LC100 and MCD12Q1 fractions from ever being mixed in one stack."""
+    prod = (cfg.get("landcover") or {}).get("product")
+    return os.path.join(cfg["work_dir"], "landcover", *([str(prod)] if prod else []))
+
+
+def landcover_sources(lc):
+    """{year: path}. ``paths`` is either a {year: path-or-glob} map, or a template with {year} (or a glob containing
+    {year}) together with ``years: [first, last]``."""
+    ps = lc.get("paths") or {}
+    if isinstance(ps, dict):
+        items = {int(y): p for y, p in ps.items()}
+    else:
+        y0, y1 = (lc.get("years") or [None, None])[:2]
+        if y0 is None:
+            raise ValueError("landcover.paths given as a template needs landcover.years: [first, last]")
+        items = {y: str(ps).format(year=y) for y in range(int(y0), int(y1) + 1)}
+    out = {}
+    for y, p in sorted(items.items()):
+        hits = sorted(glob.glob(os.path.expanduser(str(p)))) if any(c in str(p) for c in "*?[") else [p]
+        out[y] = hits[0] if hits else str(p)
+    return out
+
+
 def build_landcover(cfg, year=None, force=False):
     grid = make_grid(cfg)
     lc = cfg.get("landcover") or {}
     classes = lc.get("classes", {})
+    nodata = lc.get("nodata")          # e.g. [255] for MCD12Q1: fractions are over valid pixels only
     done = []
-    for y, p in sorted((lc.get("paths") or {}).items()):
+    for y, p in landcover_sources(lc).items():
         if year and int(y) != int(year):
             continue
-        cp = os.path.join(cfg["work_dir"], "landcover", f"lc_{int(y)}.npz")
+        cp = os.path.join(_lc_dir(cfg), f"lc_{int(y)}.npz")
         if os.path.exists(cp) and not force:
             done.append(int(y))
             continue
         if not os.path.exists(p):
             log.warning("land cover %s for %s missing; skipped", p, y)
             continue
+        valid = None
+        if nodata is not None:
+            nd = np.asarray(nodata)
+            valid = aggregate_raster(p, grid, func=lambda x: (~np.isin(x, nd)).astype(np.float64),
+                                     stats=("mean",))["mean"]
+            valid = np.where(valid > 0, valid, np.nan)
         out = {}
         for name, codes in classes.items():
             codes = np.asarray(codes)
             a = aggregate_raster(p, grid, func=lambda x, c=codes: np.isin(x, c).astype(np.float64),
-                                 stats=("mean",))
-            out[f"lc_{name}"] = a["mean"].astype(np.float32)
+                                 stats=("mean",))["mean"]
+            out[f"lc_{name}"] = (a / valid if valid is not None else a).astype(np.float32)
         os.makedirs(os.path.dirname(cp), exist_ok=True)
-        np.savez(cp, **out)
+        tmp = cp + ".tmp.npz"
+        np.savez(tmp, **out)
+        os.replace(tmp, cp)
         done.append(int(y))
     return done
 
 
 def _load_landcover(cfg):
-    d = os.path.join(cfg["work_dir"], "landcover")
+    d = _lc_dir(cfg)
     out = {}
     for p in sorted(glob.glob(os.path.join(d, "lc_*.npz"))):
-        out[int(os.path.basename(p)[3:7])] = dict(np.load(p))
+        b = os.path.basename(p)
+        if ".tmp." in b:
+            continue
+        out[int(b[3:7])] = dict(np.load(p))
     return out
 
 
@@ -792,8 +833,7 @@ def assemble(cfg, force=False):
             b = (d.day_of_year - 1) // 16
             layers["ndvi_anomaly"] = (layers[src] - cl[b]) if b in cl else np.full(grid.shape, np.nan, np.float32)
         if lc_names:
-            years = np.array(sorted(lcs))
-            y = int(years[np.argmin(np.abs(years - d.year))])
+            y = select_epoch(sorted(lcs), d.year, (cfg.get("landcover") or {}).get("select", "nearest"))
             for n in lc_names:
                 layers[n] = lcs[y].get(n, np.full(grid.shape, np.nan, np.float32))
             layers["lc_epoch_gap_years"] = np.full(grid.shape, abs(d.year - y), np.float32)

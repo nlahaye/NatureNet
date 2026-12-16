@@ -273,3 +273,29 @@ def test_new_inputs_rewrite_scenes(env):
     ch = meta["channels"]
     sc = np.asarray(zarr.open_array(idx["path"].iat[0], mode="r"))
     assert np.allclose(sc[ch.index("snow")], 0)                # rewritten from the new cache
+
+
+def test_landcover_product_template_nodata(tmp_path):
+    """MCD12Q1-style config: {year} glob template, per-product cache dir, fractions over valid pixels."""
+    H = W = 80
+    yy, xx = np.mgrid[0:H, 0:W]
+    lcd = tmp_path / "landcover"
+    lcd.mkdir()
+    for y in (2001, 2003):
+        a = np.where(xx < 40, 1, 10).astype(np.uint8)
+        a[:, 40:42] = 255                                            # fill inside a herb cell
+        _tif(lcd / f"MCD12Q1.061_LC_Type1_doy{y}001_aid0001.tif", a, None, "uint8")
+    cfg = dict(work_dir=str(tmp_path / "work"),
+               grid=dict(lon_bounds=[LON0, LON0 + 0.2], lat_bounds=[LAT1 - 0.2, LAT1], res_deg=0.01),
+               landcover=dict(product="MCD12Q1.061_LC_Type1", years=[2001, 2003], nodata=[255],
+                              paths=str(lcd / "MCD12Q1.061_LC_Type1_doy{year}001_aid*.tif"),
+                              classes=dict(forest=[1, 2, 3, 4, 5, 8, 9], herb=[10])))
+    assert pipeline.build_landcover(cfg) == [2001, 2003]             # 2002 missing: warned and skipped
+    assert os.path.exists(tmp_path / "work" / "landcover" / "MCD12Q1.061_LC_Type1" / "lc_2001.npz")
+    lcs = pipeline._load_landcover(cfg)
+    assert sorted(lcs) == [2001, 2003]
+    h = lcs[2001]["lc_herb"]
+    assert np.allclose(h[:, 10], 1.0) and np.allclose(lcs[2001]["lc_forest"][:, :10], 1.0)   # fill not counted
+    legacy = dict(cfg, landcover=dict(cfg["landcover"], product=None))
+    assert pipeline._load_landcover(legacy) == {}                    # flat legacy dir is separate
+    assert pipeline.select_epoch([2001, 2003], 2002, "latest_before") == 2001

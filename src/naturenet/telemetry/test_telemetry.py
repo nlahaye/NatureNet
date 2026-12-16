@@ -162,3 +162,24 @@ def test_missing_source_lists_folder(tmp_path, capsys):
     assert ingest.run(dict(dataset_id="c", out_dir=str(tmp_path / "o"), source=dict(paths=[want]))) is None
     out = capsys.readouterr().out
     assert "Mountain_caribou_in_British_Columbia-gps.csv" in out and "telemetry source not found" in out
+
+
+def test_env_coverage_date_only_end_and_vector_bbox(tmp_path):
+    """Daily granules end at midnight of their date (whole day counts); vector granules get a bbox from the file."""
+    from naturenet.telemetry import env_coverage as ec
+    import geopandas as gpd
+    from shapely.geometry import LineString
+    roads = tmp_path / "NRN_AB_17_0_en.gpkg"
+    gpd.GeoDataFrame(geometry=[LineString([(-118, 51), (-114, 53)])], crs="EPSG:4326").to_file(roads, layer="ROADSEG")
+    pm = tmp_path / "pm.csv"
+    pd.DataFrame([dict(product="SNOW", granule_id="d1", time_start="2005-03-17", time_end="2005-03-17",
+                       lon_min=-125, lon_max=-110, lat_min=49, lat_max=60, path="x", status="ok"),
+                  dict(product="NRN", granule_id="r", time_start=None, time_end=None, lon_min=None, lon_max=None,
+                       lat_min=None, lat_max=None, path=str(roads), status="exists")]).to_csv(pm, index=False)
+    g = ec.load_product_manifests([str(pm)])
+    fixes = pd.DataFrame(dict(latitude=[52.0, 52.0], longitude=[-116.0, -116.0],
+                              timestamp=pd.to_datetime(["2005-03-17 14:00", "2005-03-18 01:00"])))
+    assert ec.fix_coverage(fixes, g[g["product"] == "SNOW"], dict(kind="daily"))[2].tolist() == [True, False]
+    r = g[g["product"] == "NRN"].iloc[0]
+    assert (r.lon_min, r.lon_max, r.lat_min, r.lat_max) == (-118.0, -114.0, 51.0, 53.0)
+    assert ec.fix_coverage(fixes, g[g["product"] == "NRN"], dict(kind="snapshot"))[2].all()
