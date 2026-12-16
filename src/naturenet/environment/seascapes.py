@@ -31,6 +31,7 @@ import argparse
 import glob
 import json
 import os
+import sys
 import time
 
 import numpy as np
@@ -88,6 +89,21 @@ def scene_dates(conf):
     if conf.get("complete_scenes_only", True) and "complete" in idx:
         idx = idx[idx["complete"].astype(str).str.lower().isin(["true", "1"])]
     return [(int(t), pd.Timestamp(d).normalize()) for t, d in zip(idx["t"], idx["date"])]
+
+
+def no_scenes_reason(conf):
+    """None when there are scenes to process, else why not (missing / empty index, no complete scenes)."""
+    path = conf["scene_index_csv"]
+    if not os.path.exists(path):
+        return f"scene index {path} missing (run cmems_env assemble first)"
+    idx = pd.read_csv(path)
+    if idx.empty:
+        return (f"scene index {path} has no scenes (no track days: check the cmems_env tracks files exist, then "
+                f"rerun cmems_env pull / assemble)")
+    if not scene_dates(conf):
+        return (f"none of the {len(idx)} scenes in {path} is complete (cmems_env pull unfinished: rerun pull / "
+                f"assemble, or set complete_scenes_only: false)")
+    return None
 
 
 def out_path(conf, t):
@@ -405,6 +421,10 @@ def main(argv=None):
     conf = load_conf(a.yaml)
     if a.overwrite:
         conf["overwrite"] = True
+    why = no_scenes_reason(conf)
+    if why:
+        print(f"WARNING: seascapes {conf.get('tag', '')}: {why}; nothing to do (exit 3, rerun when the scenes exist)")
+        return 3
     if a.stage in ("download", "all"):
         download(conf)
     if a.stage in ("regrid", "all"):
@@ -414,4 +434,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
