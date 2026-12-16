@@ -134,3 +134,22 @@ def test_choice_table_true_false_strings(tmp_path):
                                 columns={"ID": "uid", "step_id_": "stratum_id", "case_": "chosen", "elev.z": "elev_z"},
                                 features=["elev_z"]))
     assert df["chosen"].tolist() == [1, 0, 1, 0]
+
+
+def test_choice_table_loose_headers_and_missing_context(tmp_path, capsys):
+    import json
+    import pandas as pd
+    from naturenet.models.ssf.choice_sets import load_choice_table
+    rows = [dict(ID="Z1", Strata=s, Case=int(k == 0), **{"Tactic.Cont": " tactic", "Step.Length": 10.0 + k})
+            for s in range(3) for k in range(4)]
+    pd.DataFrame(rows).to_csv(tmp_path / "a.txt", sep="\t", index=False)
+    cfg = dict(dataset_id="z", out_dir=str(tmp_path / "out"), path=str(tmp_path / "a.txt"),
+               columns={"id": "uid", "strata": "stratum_id", "case": "chosen", "TacticCont": "lion_recent",
+                        "Step Length": "step_length"},
+               recode={"lion_recent": {"Tactic": 1, "Control": 0}},
+               features=["step_length", "grassland"], context=["lion_recent"])
+    df = load_choice_table(cfg)                                  # case / punctuation-insensitive header match
+    assert set(df["lion_recent"]) == {1} and df["stratum_id"].nunique() == 3
+    assert "grassland" in capsys.readouterr().out                # missing feature: warned and dropped, not fatal
+    man = json.load(open(tmp_path / "out" / "z_manifest.json"))
+    assert man["dropped_columns"] == ["grassland"] and man["features"] == ["step_length"]
