@@ -26,6 +26,7 @@ import fnmatch
 import json
 import logging
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -58,6 +59,10 @@ def make_grid(cfg):
     return Grid(b[0], b[1], b[2], b[3], float(cfg["grid"]["res"]))
 
 
+class NoTrackDays(RuntimeError):
+    """The tracks that define the scene days are missing or empty (exit 3: rerun later)."""
+
+
 def track_days(cfg):
     """Unique UTC days with fixes inside the bbox, from the track CSVs."""
     b = cfg["grid"]["bbox"]
@@ -81,6 +86,10 @@ def plan_days(cfg):
     tc = cfg["time"]
     pad = int(tc.get("pad_days", 1))
     tdays = track_days(cfg) if tc.get("tracks") else pd.DatetimeIndex([])
+    if tc.get("tracks") and not len(tdays) and ("auto" in (tc.get("start", "auto"), tc.get("end", "auto"))
+                                             or tc.get("write_days", "track") == "track"):
+        raise NoTrackDays("no fixes in the bbox in any tracks file (missing files are listed above); nothing to "
+                          "plan. Rerun once the tracks exist.")
     start = pd.Timestamp(tc["start"]) if tc.get("start", "auto") != "auto" else tdays.min() - pd.Timedelta(days=pad)
     end = pd.Timestamp(tc["end"]) if tc.get("end", "auto") != "auto" else tdays.max() + pd.Timedelta(days=pad)
     if tc.get("write_days", "track") == "track" and len(tdays):
@@ -622,5 +631,14 @@ def _exit_if_pending(cfg, what):
         os._exit(3)
 
 
+def _main():
+    try:
+        main()
+    except NoTrackDays as e:
+        log.warning("%s", e)
+        logging.shutdown()
+        sys.exit(3)
+
+
 if __name__ == "__main__":
-    main()
+    _main()

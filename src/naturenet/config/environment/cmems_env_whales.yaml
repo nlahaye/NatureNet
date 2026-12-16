@@ -140,12 +140,12 @@ sources:
     block_days: 4
   # --- multi-observation surface salinity/density ---
   - name: sss
-    datasets: [cmems_obs-mob_glo_phy-sss_my_multi_P1D, cmems_obs-mob_glo_phy-sss_nrt_multi_P1D]
+    datasets: [cmems_obs-mob_glo_phy-sss_my_multi_P1D-m, cmems_obs-mob_glo_phy-sss_nrt_multi_P1D]
     variables: [sos, dos]
     block_days: 32
   # --- multi-observation total (geostrophic + Ekman) surface currents ---
   - name: cur_obs
-    datasets: [cmems_obs-mob_glo_phy-cur_my_0.25deg_P1D-m, cmems_obs-mob_glo_phy-cur_nrt_0.25deg_P1D-m]
+    datasets: [cmems_obs-mob_glo_phy-cur_my_0.125deg_P1D-m, cmems_obs-mob_glo_phy-cur_nrt_0.25deg_P1D-m]
     variables: [uo, vo, ue, ve]
     depths: {default: [0]}
     rename: {uo: uo_obs, vo: vo_obs}
