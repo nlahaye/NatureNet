@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `naturenet.sim.movebench_eval`: MoveBench (release 1.0.0) as a secondary evaluation. `protocol` matches MoveBench
+  animals to ours and writes a training CSV without MoveBench test data (test-individual animals and their packmates
+  held out; fixes after each temporal-test cutoff dropped); `folds` writes a one-held-out-fold file; `score` runs
+  the 2 h models as multi-step rollouts for the 12 h / 1 d / 7 d horizons, scores them with MoveBench's own scorer
+  (discrete ensembles) and ranks them against the release baselines, with a no-move check of the scoring path.
+  Optional extra `movebench`.
 - `naturenet.telemetry`: telemetry ingest (Movebank / CSV) with dataset manifests, capability flags and provenance;
   audit (QC, timestep feasibility, grid-step diagnostics, coverage); cross-species overlap / encounters;
   environment-product coverage with future-information flags (reads the eo-data-pull product manifest CSV);
