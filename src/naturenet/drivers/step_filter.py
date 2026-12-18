@@ -10,11 +10,14 @@ keep_if_any matches (both may be given; drop wins). Every condition inside one r
         - {months: [11, 12]}       # calendar month of the fix (1-12)
         - {lat_max: 32.0}          # latitude < 32 (lat_min: latitude >= value; both = a band)
       # other rule keys: lon_min, lon_max (lon_min <= lon < lon_max), years: [...],
-      #   date_ranges: [[2015-11-01, 2015-12-31], ...] (inclusive days), uids: [...] (animal ids)
+      #   date_ranges: [[2015-11-01, 2015-12-31], ...] (inclusive days), uids: [...] (animal ids),
+      #   fix_table: {csv: <flags>.csv, flag_col: drop, keys: [uid, timestamp]}  (fixes listed in a per-fix flag table,
+      #   e.g. naturenet.telemetry.argos_filter <id>_fix_flags.csv: rows with flag_col == 1 match; timestamps are
+      #   compared in UTC to the second; keys [timestamp] alone matches any uid)
       # keep_if_any: [...]         # same rule syntax
 
 Columns used (any missing column makes the rules that need it fail loudly): month or timestamp, latitude, longitude,
-timestamp (years / date_ranges), uid (uids).
+timestamp (years / date_ranges / fix_table), uid (uids / fix_table).
 
 Steps: a step is the move from fix p to fix p + 1 of one segment. keep_steps keeps a row (decision fix p) only when
 fix p is kept and fix p + 1 is kept (or absent from the table, e.g. the last decoded fix), so a step never starts or
@@ -26,7 +29,31 @@ seg_pos rows, so removing a fix removes the steps into and out of it.
 import numpy as np
 import pandas as pd
 
-RULE_KEYS = {"months", "years", "lat_min", "lat_max", "lon_min", "lon_max", "date_ranges", "uids"}
+RULE_KEYS = {"months", "years", "lat_min", "lat_max", "lon_min", "lon_max", "date_ranges", "uids", "fix_table"}
+_FIX_TABLES = {}
+
+
+def _utc_seconds(ts):
+    t = pd.to_datetime(pd.Series(ts), utc=True, errors="coerce")
+    return (t.dt.tz_localize(None).astype("int64") // 10**9).to_numpy()
+
+
+def _fix_table_keys(spec):
+    """Set of keys of the flagged fixes in a per-fix table (cached per (csv, flag_col, keys))."""
+    csv, col = spec["csv"], spec.get("flag_col", "drop")
+    keys = tuple(spec.get("keys", ("uid", "timestamp")))
+    ck = (csv, col, keys)
+    if ck not in _FIX_TABLES:
+        import os
+        if not os.path.exists(csv):
+            raise FileNotFoundError(f"step_filter fix_table: {csv} not found")
+        t = pd.read_csv(csv, dtype={"uid": str})
+        if col not in t:
+            raise KeyError(f"step_filter fix_table: column {col!r} not in {csv}")
+        t = t[pd.to_numeric(t[col], errors="coerce").fillna(0).astype(int) == 1]
+        parts = [t[k].astype(str).to_numpy() if k != "timestamp" else _utc_seconds(t[k]) for k in keys]
+        _FIX_TABLES[ck] = set(zip(*parts)) if parts else set()
+    return keys, _FIX_TABLES[ck]
 
 
 def _norm(spec):
@@ -85,6 +112,10 @@ def rule_match(df, rule):
         m &= dm
     if "uids" in rule:
         m &= _col(df, "uid").astype(str).isin([str(u) for u in rule["uids"]]).to_numpy()
+    if "fix_table" in rule:
+        keys, flagged = _fix_table_keys(rule["fix_table"])
+        parts = [_col(df, k).astype(str).to_numpy() if k != "timestamp" else _utc_seconds(_col(df, k)) for k in keys]
+        m &= np.fromiter((x in flagged for x in zip(*parts)), bool, count=len(df))
     return m
 
 
