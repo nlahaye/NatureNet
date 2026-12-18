@@ -15,6 +15,7 @@ min_latent / max_latent / num_runs, n_folds), so the file names are rebuilt exac
   swirl_nn_s1  <run_uid>_<K>_<seed>_naturenet_MLP_S1_new1_LL[_test]_KF_<k>.npz  LL
   swirl_nn_s2  <run_uid>_<K>_<seed>_naturenet_MLP_S2_new2_LL[_test]_KF_<k>.npz  LL
   hiavi        <run_uid>_<K>_<seed>_hiavi_LL[_test]_KF_<k>.npz                  LL
+  ssf          <run_uid>_<K>_<seed>_ssf_LL[_test]_KF_<k>.npz                    LL (grid SSF / HMM-SSF)
   hiql_iavi    csv: ll_iavi.csv (num_trajs, fold, train_ll, test_ll); K = 1 reference line
 With a sweep, run_uid = <base>_loop_<i>_latent_<K>_states and seed = base seed + i (swirl_data.iter_loop_configs).
 
@@ -72,6 +73,11 @@ METHODS = {
                   train="{K}_{seed}_hiavi_LL_KF_{k}.npz",
                   test="{K}_{seed}_hiavi_LL_test_KF_{k}.npz"),
     "hiql_iavi": dict(label="IAVI (hiql, K=1)", color="#7f7f7f", kind="csv"),
+    # grid SSF (K = 1) / HMM-SSF (K > 1) on the same steps and actions (naturenet.models.ssf.grid_ssf); use alias:
+    # for several variants (habitat profile / one-hot / movement only)
+    "ssf": dict(label="SSF / HMM-SSF", color="#bcbd22", kind="ll",
+                train="{K}_{seed}_ssf_LL_KF_{k}.npz",
+                test="{K}_{seed}_ssf_LL_test_KF_{k}.npz"),
 }
 SPLITS = ("train", "test")
 
