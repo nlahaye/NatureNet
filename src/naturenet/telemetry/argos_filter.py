@@ -288,6 +288,26 @@ def read_table(cfg):
     return df, is_orig & ~bad.to_numpy()
 
 
+def _group_index(groups):
+    """{name: fold} for fold groups, plus every unambiguous '_'-suffix of each group name, so bare track ids
+    ('10839'), year-prefixed ids ('2015_10839') and full run-prefixed group names all resolve to the same fold."""
+    idx, amb = {}, set()
+    for k, fg in enumerate(groups):
+        for g in fg:
+            parts = str(g).split("_")
+            for i in range(len(parts)):
+                key = "_".join(parts[i:])
+                if key in idx and idx[key] != k:
+                    amb.add(key)
+                idx.setdefault(key, k)
+    for key in amb:
+        idx.pop(key, None)
+    for k, fg in enumerate(groups):        # full names always win
+        for g in fg:
+            idx[str(g)] = k
+    return idx
+
+
 def _fold_of(cfg, flags):
     fo = cfg.get("folds") or {}
     if not fo.get("json"):
@@ -297,11 +317,14 @@ def _fold_of(cfg, flags):
         return None
     with open(fo["json"]) as f:
         groups = json.load(f)
-    g2f = {str(g): k for k, fg in enumerate(groups) for g in fg}
+    g2f = _group_index(groups)
     g = flags["uid"].astype(str)
-    if cfg.get("group_prefix_from_year"):
-        g = flags["timestamp"].dt.year.astype(str) + "_" + g
     fold = g.map(g2f)
+    if cfg.get("group_prefix_from_year") or fold.isna().any():
+        gy = flags["timestamp"].dt.year.astype(str) + "_" + g
+        fold = gy.map(g2f).fillna(fold) if cfg.get("group_prefix_from_year") else fold.fillna(gy.map(g2f))
+    if fold.isna().any() and not fold.isna().all():
+        print(f"NOTE: {int(fold.isna().sum())} fixes in {g[fold.isna()].nunique()} tracks map to no fold group")
     if fold.isna().all():
         print("WARNING: no fix maps to a fold group (check folds.group / group_prefix_from_year); by_fold skipped")
         return None
@@ -320,7 +343,9 @@ def run(cfg, force=False):
     summ_path = os.path.join(out, f"{did}_summary.json")
     if os.path.exists(summ_path) and not force:
         with open(summ_path) as f:
-            if json.load(f).get("settings_sha") == sha:
+            fj = (cfg.get("folds") or {}).get("json")
+            need_fold = bool(fj) and os.path.exists(fj) and not os.path.exists(os.path.join(out, f"{did}_by_fold.csv"))
+            if json.load(f).get("settings_sha") == sha and not need_fold:
                 print(f"argos_filter {did}: up to date ({summ_path}); --force to redo")
                 return 0
     df, use = read_table(cfg)
@@ -421,7 +446,7 @@ def grid_diagnostic(cfg, force=False):
     fp = os.path.join(yml.get("folds_dir", yml["out_dir"]), f"folds_{int(yml.get('n_folds', 5))}_seed{int(yml.get('fold_seed', 0))}.json")
     if os.path.exists(fp):
         with open(fp) as f:
-            folds = {str(x): k for k, fg in enumerate(json.load(f)) for x in fg}
+            folds = _group_index(json.load(f))
     pre = str(yml["df_run_uid"]) + "_"
     rows = []
     act_files, _ = input_files(yml)
@@ -452,9 +477,9 @@ def grid_diagnostic(cfg, force=False):
     d = pd.DataFrame(rows)
     agg = d.groupby("fold", dropna=False)[["steps", "stay", "reversal", "touch", "steps_kept", "stay_kept",
                                             "reversal_kept"]].sum().reset_index()
-    tot = agg.sum(numeric_only=True)
+    tot = agg.drop(columns="fold").sum().to_dict()
     tot["fold"] = "all"
-    agg = pd.concat([agg, tot.to_frame().T], ignore_index=True)
+    agg = pd.concat([agg.astype({"fold": object}), pd.DataFrame([tot])], ignore_index=True)
     for c in ("stay", "reversal", "touch"):
         agg[c + "_share"] = agg[c] / agg["steps"]
     for c in ("stay", "reversal"):
