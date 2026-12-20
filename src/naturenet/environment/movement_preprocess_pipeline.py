@@ -4,7 +4,7 @@ import argparse
 import pickle
 import sparse
 import pandas as pd
-from sit_fuse.utils import read_yaml
+from naturenet.config_io import read_yaml
 import numpy as np
 
 from naturenet.environment.grid_utils import Grid, compute_transition_probabilities, split_movement_streams,\
@@ -481,6 +481,9 @@ if __name__ == '__main__':
 
     #Translate config to dictionary
     yml_conf = read_yaml(args.yaml)
+    # Output folders may not exist on a fresh run; every stage writes into out_dir and/or df_dir.
+    for _d in {yml_conf.get("out_dir"), yml_conf.get("df_dir")} - {None, ""}:
+        os.makedirs(_d, exist_ok=True)
 
 
     if yml_conf["init_preprocess"]:

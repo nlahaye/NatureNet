@@ -498,6 +498,7 @@ def _save_segment_params(out_dir, run_uid, params, dfs):
                 fixes_per_segment=dict(min=int(L.min()), median=float(np.median(L)), max=int(L.max())) if L.size
                 else None)
     info["bounds"] = None if params.get("bounds") is None else [list(map(float, b)) for b in params["bounds"]]
+    os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, run_uid + "_dfs_params.json"), "w") as f:
         json.dump(info, f, indent=1)
     if L.size:
@@ -534,6 +535,7 @@ def split_pre_split_streams(dfs_by_id, ids, out_dir, run_uid, max_gap_days=2.0, 
                                            min_len=min_len, overlap=overlap)
         print(ids[i], len(final_dfs[ids[i]]), "segments")
 
+    os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, run_uid + '_dfs.pkl'), 'wb') as f:
          pickle.dump(final_dfs, f, protocol=pickle.HIGHEST_PROTOCOL)
     _save_segment_params(out_dir, run_uid, dict(max_gap_days=max_gap_days, max_len=max_len, min_len=min_len,
@@ -583,6 +585,7 @@ def split_movement_streams(movement_df, out_dir, run_uid, max_gap_days=2.0, max_
     print(f"Segmented {len(final_dfs)} tracks; {n_fix_kept}/{int(n_in.sum())} fixes are in a segment")
 
     print("SAVING", os.path.join(out_dir, run_uid + '_dfs.pkl'))
+    os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, run_uid + '_dfs.pkl'), 'wb') as f:
         pickle.dump(final_dfs, f, protocol=pickle.HIGHEST_PROTOCOL)
     _save_segment_params(out_dir, run_uid, dict(max_gap_days=max_gap_days, max_len=max_len, min_len=min_len,

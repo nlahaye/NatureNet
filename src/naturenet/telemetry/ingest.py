@@ -18,6 +18,9 @@ Config (one dataset per file)::
       drop_invisible: true                 # Movebank `visible == false`
       drop_marked_outliers: true           # manually-marked / algorithm-marked outliers
       sensor_types: [gps]                  # keep only these sensor-type values (case-insensitive); null = all
+      taxa: null                           # keep only these taxa (e.g. [Canis latrans]) when one Movebank study
+                                           # holds several species; matched case-insensitively against the
+                                           # individual-taxon column or source.reference_csv (animal-id -> taxon)
       bounds: {lon: [-125, -110], lat: [49, 60]}    # optional coarse box
       time_window: [2002-01-01, 2015-12-31]         # optional
     groups:                                # optional pack / herd ids for grouped CV
@@ -121,6 +124,13 @@ def apply_filters(df, filters, report):
     if f.get("sensor_types") and "sensor_type" in df:
         keep = {s.lower() for s in f["sensor_types"]}
         df = _drop(~df["sensor_type"].astype(str).str.lower().isin(keep), "sensor_type")
+    if f.get("taxa"):
+        keep = {str(t).strip().lower() for t in f["taxa"]}
+        if "species_src" in df and df["species_src"].notna().any():
+            df = _drop(~df["species_src"].astype(str).str.strip().str.lower().isin(keep), "taxa")
+        else:
+            print(f"WARNING: taxa filter {sorted(keep)} requested but the source has no taxon column "
+                  "(set source.reference_csv); no taxon filter applied")
     if f.get("bounds"):
         (x0, x1), (y0, y1) = f["bounds"]["lon"], f["bounds"]["lat"]
         df = _drop(~df["longitude"].between(x0, x1) | ~df["latitude"].between(y0, y1), "bounds")
@@ -130,6 +140,25 @@ def apply_filters(df, filters, report):
     dup = df.duplicated(subset=["uid", "timestamp"], keep="first")
     df = _drop(dup, "duplicate_uid_timestamp")
     report["filters"] = steps
+    return df
+
+
+def attach_reference_taxa(df, reference_csv):
+    """Fill species_src from a Movebank reference-data CSV (animal-id, animal-taxon) when the locations lack it."""
+    if not reference_csv:
+        return df
+    if not os.path.exists(reference_csv):
+        print(f"WARNING: reference data not found, taxa not attached: {reference_csv}")
+        return df
+    ref = pd.read_csv(reference_csv, dtype=str)
+    idc = next((c for c in ("animal-id", "individual-local-identifier") if c in ref.columns), None)
+    txc = next((c for c in ("animal-taxon", "individual-taxon-canonical-name") if c in ref.columns), None)
+    if idc is None or txc is None:
+        print(f"WARNING: {reference_csv} has no animal-id / animal-taxon columns; taxa not attached")
+        return df
+    m = ref.dropna(subset=[idc]).drop_duplicates(idc).set_index(idc)[txc]
+    mapped = df["uid"].map(m)
+    df["species_src"] = mapped.where(mapped.notna(), df["species_src"]) if "species_src" in df else mapped
     return df
 
 
@@ -210,6 +239,7 @@ def run(cfg, force=False):
         print(f"WARNING: {did}: every source failed to read")
         return None
     df = pd.concat(frames, ignore_index=True)
+    df = attach_reference_taxa(df, src.get("reference_csv"))
     report = dict(dataset_id=did, sources=reports, n_rows_raw=int(len(df)))
     df = apply_filters(df, cfg.get("filters"), report)
     df = attach_groups(df, cfg.get("groups"))

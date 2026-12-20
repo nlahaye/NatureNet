@@ -20,7 +20,7 @@ TRACK_COLUMNS = ["dataset_id", "species", "uid", "deployment_id", "group_id", "t
 REQUIRED_TRACK_COLUMNS = ["uid", "timestamp", "latitude", "longitude"]
 
 CAPABILITIES = ("choice_sets", "georeferenced_locations", "timestamps", "ordered_trajectories",
-                "observed_encounters", "joint_species_tracks", "group_ids")
+                "observed_encounters", "joint_species_tracks", "group_ids", "step_metrics")
 
 # What each workflow needs. Keep in sync with the study plans (naturenet-terrestrial-studies/config/plans).
 WORKFLOW_REQUIREMENTS = {
@@ -32,6 +32,9 @@ WORKFLOW_REQUIREMENTS = {
     "encounter_conditioned_choice": ("choice_sets", "observed_encounters"),
     "interaction_analysis": ("joint_species_tracks", "georeferenced_locations", "timestamps"),
     "telemetry_audit": ("georeferenced_locations", "timestamps"),
+    # regular-interval step lengths / turning angles (with or without coordinates, e.g. the coordinate-free
+    # Washington Predator-Prey Project HMM tables): naturenet.models.hmm.step_hmm
+    "fit_step_hmm": ("step_metrics", "ordered_trajectories", "timestamps"),
 }
 
 
@@ -48,6 +51,7 @@ class Capabilities:
     observed_encounters: bool = False
     joint_species_tracks: bool = False
     group_ids: bool = False
+    step_metrics: bool = False
 
     @classmethod
     def from_dict(cls, d):
