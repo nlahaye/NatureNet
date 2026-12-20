@@ -17,6 +17,8 @@ Config (one dataset per file)::
     filters:
       drop_invisible: true                 # Movebank `visible == false`
       drop_marked_outliers: true           # manually-marked / algorithm-marked outliers
+      drop_mortality: false                # drop fixes whose Movebank mortality-status starts with "yes" (collar on a
+                                           # dead animal); no-op when the column is absent
       sensor_types: [gps]                  # keep only these sensor-type values (case-insensitive); null = all
       taxa: null                           # keep only these taxa (e.g. [Canis latrans]) when one Movebank study
                                            # holds several species; matched case-insensitively against the
@@ -57,7 +59,8 @@ MOVEBANK_COLUMNS = {
     "individual-taxon-canonical-name": "species_src",
     "study-name": "study_name",
 }
-MOVEBANK_FLAGS = ("visible", "manually-marked-outlier", "algorithm-marked-outlier", "import-marked-outlier")
+MOVEBANK_FLAGS = ("visible", "manually-marked-outlier", "algorithm-marked-outlier", "import-marked-outlier",
+                  "mortality-status")
 
 
 def _truthy(s):
@@ -121,6 +124,9 @@ def apply_filters(df, filters, report):
         for c in ("flag_manually_marked_outlier", "flag_algorithm_marked_outlier", "flag_import_marked_outlier"):
             if c in df:
                 df = _drop(_truthy(df[c]), c.replace("flag_", ""))
+    if f.get("drop_mortality") and "flag_mortality_status" in df:
+        df = _drop(df["flag_mortality_status"].astype(str).str.strip().str.lower().str.startswith("yes"),
+                   "mortality_status")
     if f.get("sensor_types") and "sensor_type" in df:
         keep = {s.lower() for s in f["sensor_types"]}
         df = _drop(~df["sensor_type"].astype(str).str.lower().isin(keep), "sensor_type")

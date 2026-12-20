@@ -321,6 +321,19 @@ def _assign(df, cfg):
         if "lat" in box:
             m &= df["latitude"].between(*box["lat"])
         df.loc[m & df["study_area"].isna(), "study_area"] = name
+    ref = cfg.get("study_area_from")       # per-animal site from deployment data overrides the boxes
+    if ref:
+        if os.path.exists(ref.get("csv", "")):
+            r = pd.read_csv(ref["csv"])
+            site = r.set_index(ref.get("id_col", "animal-id"))[ref.get("col", "study-site")].astype(str)
+            site = site[~site.index.duplicated()].map(lambda v: (ref.get("map") or {}).get(v, v))
+            hit = df["uid"].astype(str).map(site)
+            df.loc[hit.notna(), "study_area"] = hit[hit.notna()]
+            if hit.isna().any():
+                print(f"WARNING: {df.loc[hit.isna(), 'uid'].nunique()} animals not in {ref['csv']}; "
+                      "their study area comes from the lon / lat boxes")
+        else:
+            print(f"WARNING: study_area_from csv not found ({ref.get('csv')}); using the lon / lat boxes")
     seasons = cfg.get("seasons")
     if seasons:
         mon = pd.to_datetime(df["timestamp"]).dt.month

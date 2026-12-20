@@ -17,7 +17,7 @@ Config::
                 trans: [TRI, PercOpen, Dist2Road, COUG_RSF, WOLF_RSF],
                 step_covs: [daytime, cosinor12], zeromass: auto,
                 init: {mean: [100, 450], sd: [100, 450], zeromass: [0.01, 0.005], kappa: [0.1, 0.5]}}
-    models: [iid, null, covariates]   # iid = one state; null = 2 states, no covariates (Bassing m1);
+    models: [iid, "null", covariates]   # iid = one state; null = 2 states, no covariates (Bassing m1);
                                       # covariates = step_covs on step mean / sd and trans on transitions (m2)
     n_states: 2
     n_folds: 5                        # leave-animals-out folds (uid); 0 = full-data fit only
@@ -356,6 +356,7 @@ def run(cfg, subset, force=False):
     summary = dict(subset=subset, dataset=spec["dataset"], n_steps=int(df["step_m"].notna().sum()),
                    n_animals=int(df["uid"].nunique()), n_tracks=int(df["track_id"].nunique()), models={})
     for name in cfg.get("models", ["iid", "null", "covariates"]):
+        name = "null" if name is None else name      # YAML reads a bare null as None
         ms = model_spec(name, spec)
         mname = name if isinstance(name, str) else name["name"]
         Nm = ms["n_states"] or N
