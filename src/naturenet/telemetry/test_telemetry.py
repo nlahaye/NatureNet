@@ -183,3 +183,22 @@ def test_env_coverage_date_only_end_and_vector_bbox(tmp_path):
     r = g[g["product"] == "NRN"].iloc[0]
     assert (r.lon_min, r.lon_max, r.lat_min, r.lat_max) == (-118.0, -114.0, 51.0, 53.0)
     assert ec.fix_coverage(fixes, g[g["product"] == "NRN"], dict(kind="snapshot"))[2].all()
+
+
+def test_splits_wait_for_preprocessing(tmp_path, capsys):
+    """No action files yet (preprocessing unfinished) -> warning, no folds file, so the launcher retries."""
+    import pandas as pd
+    from naturenet.telemetry import splits
+    mv = tmp_path / "mv.csv"
+    pd.DataFrame(dict(uid=["a", "a", "b", "b", "c", "c"], timestamp=pd.date_range("2010-01-01", periods=6, freq="8h"),
+                      latitude=55.0, longitude=-120.0)).to_csv(mv, index=False)
+    cfg = dict(movement_csv=str(mv), df_run_uid="car_8h", n_folds=5, fold_seeds=[0], group_by="group_id",
+               actions_glob=str(tmp_path / "pp" / "car_8h_*_actions.pkl"), folds_dir=str(tmp_path / "folds"))
+    assert splits.run(cfg) is None
+    assert "preprocessing has not finished" in capsys.readouterr().out
+    assert not list((tmp_path / "folds").glob("*.json"))
+    (tmp_path / "pp").mkdir()
+    for u in "abc":
+        (tmp_path / "pp" / f"car_8h_{u}_actions.pkl").write_bytes(b"x")
+    splits.run(cfg)
+    assert list((tmp_path / "folds").glob("folds_3_seed0.json"))
