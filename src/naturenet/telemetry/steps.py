@@ -323,8 +323,10 @@ def _assign(df, cfg):
         df.loc[m & df["study_area"].isna(), "study_area"] = name
     ref = cfg.get("study_area_from")       # per-animal site from deployment data overrides the boxes
     if ref:
-        if os.path.exists(ref.get("csv", "")):
-            r = pd.read_csv(ref["csv"])
+        import glob
+        hits = sorted(glob.glob(os.path.expanduser(str(ref.get("csv", "")))))   # globs allowed
+        if hits:
+            r = pd.read_csv(hits[0])
             site = r.set_index(ref.get("id_col", "animal-id"))[ref.get("col", "study-site")].astype(str)
             site = site[~site.index.duplicated()].map(lambda v: (ref.get("map") or {}).get(v, v))
             hit = df["uid"].astype(str).map(site)

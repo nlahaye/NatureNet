@@ -10,6 +10,7 @@ Config (one dataset per file)::
     citation: {doi: 10.5441/001/1.662, repository: Movebank Data Repository, license: CC0}
     source:
       paths: [/data/.../ABoVE_ Hebblewhite Alberta-BC Wolves.csv]   # globs allowed; missing files warn
+      exclude: ["*-reference-data.csv"]    # optional fnmatch patterns on file names removed from the glob hits
       format: movebank                     # movebank | csv
       columns: {}                          # extra source->canonical renames (applied after the Movebank map)
       time_format: null                    # pandas format string; default ISO / Movebank
@@ -69,10 +70,14 @@ def _truthy(s):
     return s.astype(str).str.strip().str.lower().isin(("true", "t", "1", "yes"))
 
 
-def resolve_paths(paths):
+def resolve_paths(paths, exclude=None):
+    """Expand globs; ``exclude`` drops matches whose file name fits any of these fnmatch patterns."""
+    import fnmatch
     out, missing = [], []
+    ex = list(exclude or [])
     for p in paths if isinstance(paths, (list, tuple)) else [paths]:
-        hits = sorted(glob.glob(os.path.expanduser(str(p))))
+        hits = sorted(h for h in glob.glob(os.path.expanduser(str(p)))
+                      if not any(fnmatch.fnmatch(os.path.basename(h), e) for e in ex))
         (out.extend(hits) if hits else missing.append(p))
     for m in missing:
         print(f"WARNING: telemetry source not found, skipping: {m} ({describe_missing(m)})")
@@ -153,6 +158,8 @@ def attach_reference_taxa(df, reference_csv):
     """Fill species_src from a Movebank reference-data CSV (animal-id, animal-taxon) when the locations lack it."""
     if not reference_csv:
         return df
+    hits = sorted(glob.glob(os.path.expanduser(str(reference_csv))))   # globs allowed (download names vary)
+    reference_csv = hits[0] if hits else reference_csv
     if not os.path.exists(reference_csv):
         print(f"WARNING: reference data not found, taxa not attached: {reference_csv}")
         return df
@@ -220,7 +227,7 @@ def run(cfg, force=False):
     os.makedirs(out_dir, exist_ok=True)
     man_path = os.path.join(out_dir, f"{did}_manifest.json")
     src = cfg["source"]
-    paths, missing = resolve_paths(src.get("paths") or src.get("path"))
+    paths, missing = resolve_paths(src.get("paths") or src.get("path"), src.get("exclude"))
     if not paths:
         print(f"WARNING: {did}: no telemetry files available; nothing ingested")
         return None

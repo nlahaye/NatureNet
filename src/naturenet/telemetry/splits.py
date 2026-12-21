@@ -78,6 +78,10 @@ def run(cfg, force=False):
         import glob
         sfx = "_actions.pkl"
         have = {os.path.basename(p)[:-len(sfx)] for p in glob.glob(cfg["actions_glob"])}
+        if not have:
+            print(f"WARNING: no NatureNet action files match {cfg['actions_glob']}: preprocessing has not finished "
+                  "(or wrote elsewhere). No folds written; rerun after movement_preprocess completes.")
+            return None
         members = {u: [m for m in ms if m in have] for u, ms in members.items()}
         dropped = [u for u, ms in members.items() if not ms]
         if dropped:
@@ -85,6 +89,9 @@ def run(cfg, force=False):
         members = {u: ms for u, ms in members.items() if ms}
         sizes = {u: sizes[u] for u in members}
     n = int(cfg.get("n_folds", 5))
+    if len(sizes) < 2:
+        print(f"WARNING: only {len(sizes)} {by} units; at least 2 are needed for folds. No folds written.")
+        return None
     if len(sizes) < n:
         print(f"WARNING: only {len(sizes)} {by} units for {n} folds; using {len(sizes)} folds")
         n = len(sizes)
