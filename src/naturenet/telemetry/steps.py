@@ -51,6 +51,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 import numpy as np
@@ -74,7 +75,13 @@ STEP_CAPS = dict(step_metrics=True, ordered_trajectories=True, timestamps=True)
 # ------------------------------------------------------------------------------------------------ RData reading
 def _frames_from_rdata_py(path, obj=None):
     import rdata  # pure-Python RData reader (pip install rdata); handles lists of data frames
-    conv = rdata.read_rda(path)
+
+    def data_frame(obj, attrs):             # scale() leaves n x 1 matrix columns, which pandas refuses
+        obj = {k: np.asarray(v).reshape(-1) if getattr(v, "ndim", 1) == 2 and v.shape[1] == 1 else v
+               for k, v in obj.items()}
+        return rdata.conversion.dataframe_constructor(obj, attrs)
+
+    conv = rdata.read_rda(path, constructor_dict={**rdata.conversion.DEFAULT_CLASS_MAP, "data.frame": data_frame})
     if obj is None:
         obj = next(iter(conv))
     val = conv[obj]
@@ -143,7 +150,8 @@ def read_rdata_frames(path, obj=None, names=None):
         except Exception as e:  # noqa: BLE001 - try the next reader
             errs.append(f"{reader.__name__}: {e}")
     else:
-        raise RuntimeError(f"could not read {path} ({'; '.join(errs)}). Install the python 'rdata' package or R.")
+        raise RuntimeError(f"could not read {path} ({'; '.join(errs)}). Needs the python 'rdata' package "
+                           f"({sys.executable} -m pip install rdata) or R.")
     if isinstance(got, list):
         names = list(names or BASSING_NAMES)
         if len(names) != len(got):
@@ -153,6 +161,22 @@ def read_rdata_frames(path, obj=None, names=None):
 
 
 # ------------------------------------------------------------------------------------------------ canonical table
+def table_code(name, codes):
+    """Species code in an R table name: 'md_smr', 'mdData_smr' and 'crwOut_MD_smr' -> 'md'; None if there is none."""
+    for part in re.split(r"[_.\s]+", str(name)):
+        c = re.sub(r"data$", "", part.lower())
+        if c in codes:
+            return c
+    return None
+
+
+def _timestamps(s):
+    """R POSIXct read by ``rdata`` arrives as seconds since 1970 (UTC); the R export and CSVs arrive as text."""
+    if pd.api.types.is_numeric_dtype(s):
+        return pd.to_datetime(s, unit="s", errors="coerce")
+    return pd.to_datetime(s, errors="coerce")
+
+
 def _season_label(s):
     s = str(s)
     return "Summer" if s.lower().startswith(("summer", "smr")) else "Winter" if s.lower().startswith(("winter", "wtr")) \
@@ -168,7 +192,7 @@ def canonical_steps(df, dataset_id, species, extra_map=None):
     d["species"] = species
     d["uid"] = d["uid"].astype(str)
     d["track_id"] = d["track_id"].astype(str)
-    d["timestamp"] = pd.to_datetime(d["timestamp"], errors="coerce")
+    d["timestamp"] = _timestamps(d["timestamp"])
     d["step_m"] = pd.to_numeric(d["step_m"], errors="coerce")
     d["angle"] = pd.to_numeric(d["angle"], errors="coerce")
     if "season" in d:
@@ -247,18 +271,20 @@ def run_rdata(cfg, force=False):
     frames = read_rdata_frames(path, src.get("object"), cfg.get("names"))
     by_code = {}
     for name, df in frames.items():
-        code = name.split("_")[0].lower()
-        if code not in sp:
-            print(f"WARNING: {name}: species code {code!r} not in config.species; skipped")
+        code = table_code(name, sp)
+        if code is None:
+            print(f"WARNING: {name}: no species code from config.species {sorted(sp)} in the table name; skipped")
             continue
         df = df.copy()
-        if "Season" not in df and re.search(r"_(smr|wtr)", name):
-            df["Season"] = "Summer" if "_smr" in name else "Winter"
+        if "Season" not in df and re.search(r"_(smr|wtr)", name, re.I):
+            df["Season"] = "Summer" if "_smr" in name.lower() else "Winter"
         if "StudyArea" not in df:
             m = re.search(r"_(NE|OK)$", name)
             df["StudyArea"] = m.group(1) if m else pd.NA
         df["source_table"] = name
         by_code.setdefault(code, []).append(df)
+    if not by_code:
+        raise ValueError(f"{path}: no table matches config.species {sorted(sp)}; tables are {list(frames)}")
     out = {}
     for code, parts in by_code.items():
         v = sp[code]
@@ -354,7 +380,8 @@ def _assign(df, cfg):
 
 
 def daytime_flag(ts, lat, lon):
-    """1 = daylight (solar elevation > 0, NOAA approximation), like Bassing's month-specific day hours."""
+    """1 = daylight (solar elevation > 0, NOAA approximation). The Dryad tables code the reverse (1 = night), kept as
+    published so refits can be compared with the paper: ``daytime`` coefficients have opposite signs in wa_* and wppp_*."""
     t = pd.to_datetime(ts)
     doy = t.dt.day_of_year.to_numpy()
     hr = (t.dt.hour + t.dt.minute / 60.0).to_numpy()           # UTC

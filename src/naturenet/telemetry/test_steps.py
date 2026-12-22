@@ -1,6 +1,9 @@
 """Step tables: Bassing-style coordinate-free frames and georeferenced tracks share one layout."""
+import os
+
 import numpy as np
 import pandas as pd
+import pytest
 
 from naturenet.telemetry import steps
 from naturenet.telemetry.schema import read_manifest, require, write_manifest
@@ -56,3 +59,21 @@ def test_tracks_to_steps(tmp_path):
     assert np.allclose(df["step_m"].dropna(), 111.2, atol=1.0)                 # 0.001 deg lat
     assert np.allclose(df["angle"].dropna(), 0.0, atol=1e-6)
     assert set(df["study_area"]) == {"NE"} and set(df["season_id"]) == {"Summer19"}
+
+
+def test_table_code():
+    codes = {"md", "elk", "wtd", "coug", "wolf"}
+    names = ["md_smr", "mdData_smr", "crwOut_MD_smr", "cougData_smr_OK", "crwOut_WOLF_wtr_NE", "hmm_all"]
+    assert [steps.table_code(n, codes) for n in names] == ["md", "md", "md", "coug", "wolf", None]
+
+
+def test_rdata_reader_scaled_columns_and_posixct():
+    """Fixture made in R: named list, scale() columns (n x 1 matrices), POSIXct, factors, momentuHMMData class."""
+    pytest.importorskip("rdata")
+    path = os.path.join(os.path.dirname(__file__), "testdata", "wppp_like.RData")
+    got = steps._frames_from_rdata_py(path)
+    assert list(got) == ["mdData_smr", "cougData_wtr_NE"]
+    d = steps.canonical_steps(got["mdData_smr"], "x", "y")
+    assert d["TRI"].dtype.kind == "f" and d["TRI"].notna().all()
+    assert str(d["timestamp"].iloc[0]) == "2019-07-01 08:00:00"
+    assert d["daytime"].dtype.kind in "fiu" and set(d["SnowCover"]) <= {0, 1} and set(d["season"]) == {"Summer"}
