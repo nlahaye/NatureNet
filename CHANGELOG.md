@@ -5,7 +5,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- `env_data_format` creates its `out_dir`; a fresh `env_clusters/` folder stopped the first run.
+
 ### Added
+- `naturenet.environment.preprocess_summary`: summary and go / no-go checks of movement preprocessing runs.
 - `naturenet.sim.movebench_eval`: MoveBench (release 1.0.0) as a secondary evaluation. `protocol` matches MoveBench
   animals to ours and writes a training CSV without MoveBench test data (test-individual animals and their packmates
   held out; fixes after each temporal-test cutoff dropped); `folds` writes a one-held-out-fold file; `score` runs
