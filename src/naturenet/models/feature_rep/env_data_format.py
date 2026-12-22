@@ -46,8 +46,7 @@ import pandas as pd
 import zarr
 from osgeo import gdal
 
-from sit_fuse.utils import read_yaml
-
+from naturenet.config_io import read_yaml
 AUG_RE = re.compile(r"__aug\d+")
 
 
@@ -353,6 +352,7 @@ def gen_scene_list(yml_conf):
     nearest_days = int(yml_conf.get("nearest_scene_days", 0))
 
     files = scene_files(yml_conf)
+    os.makedirs(out_dir, exist_ok=True)
     cal = [(t, d) for t, d in scene_calendar(yml_conf) if t in files]
     with open(os.path.join(df_dir, df_uid + "_dfs.pkl"), "rb") as f:
         movement_dfs = pd.read_pickle(f)

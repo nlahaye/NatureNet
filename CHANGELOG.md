@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- `telemetry.ingest` / `telemetry.schema`: the marine telemetry changes (location errors, dive records, marine readers,
+  `species` filter, `config_sha`) are back; whole-file copies of the terrestrial versions had replaced them.
+- `terrestrial_env`: empty or unreadable cached rasters are rebuilt, a channel that comes out empty everywhere is an error,
+  and the new `check` stage reports where one NDVI and one snow date lose their valid cells.
+- `scene_stack`: clear error when no scene is complete (was an IndexError in the composite step).
 - `aggregate_raster`: rasters coarser than 0.75 of a grid cell returned an all-NaN `count`, so `terrestrial_env` cached
   NDVI and snow as entirely empty on the ~250 m Washington grid (Canada's 0.01 deg grid is unaffected). Delete
   `work/cache/{ndvi,snow}` and rerun after updating.

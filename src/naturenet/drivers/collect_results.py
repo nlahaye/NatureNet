@@ -60,7 +60,8 @@ def _flatten(d, prefix="", out=None, max_list=8):
         if isinstance(v, dict):
             _flatten(v, key + ".", out, max_list)
         elif isinstance(v, list):
-            if len(v) <= max_list and all(not isinstance(x, (dict, list)) for x in v):
+            names = bool(v) and len(v) <= 40 and all(isinstance(x, str) for x in v)      # e.g. covariate lists
+            if names or (len(v) <= max_list and all(not isinstance(x, (dict, list)) for x in v)):
                 out[key] = ", ".join(map(str, v)) if any(isinstance(x, str) for x in v) else (
                     v[0] if len(v) == 1 else str(v))
             else:

@@ -11,7 +11,8 @@ Config (one dataset per file)::
     source:
       paths: [/data/.../ABoVE_ Hebblewhite Alberta-BC Wolves.csv]   # globs allowed; missing files warn
       exclude: ["*-reference-data.csv"]    # optional fnmatch patterns on file names removed from the glob hits
-      format: movebank                     # movebank | csv
+      format: movebank                     # movebank | csv | nes_netcdf | smru_diag | ssm_csv (marine_sources)
+      group: CURATED_LOCATIONS             # nes_netcdf only: CURATED_LOCATIONS | RAW_ARGOS | RAW_GPS | TRACK
       columns: {}                          # extra source->canonical renames (applied after the Movebank map)
       time_format: null                    # pandas format string; default ISO / Movebank
       timezone: UTC
@@ -26,6 +27,9 @@ Config (one dataset per file)::
                                            # individual-taxon column or source.reference_csv (animal-id -> taxon)
       bounds: {lon: [-125, -110], lat: [49, 60]}    # optional coarse box
       time_window: [2002-01-01, 2015-12-31]         # optional
+      species: [Balaenoptera musculus]     # optional: keep these individual-taxon-canonical-name values
+    location_error: {...}                  # optional: per-fix Argos / GPS error (naturenet.telemetry.location_error)
+    keep_columns: []                       # optional extra source columns to carry into the track table
     groups:                                # optional pack / herd ids for grouped CV
       column: null                         # source column holding the group, or
       map_csv: null                        # CSV with uid,group_id
@@ -35,6 +39,7 @@ Config (one dataset per file)::
 Writes ``<out_dir>/<dataset_id>_tracks.parquet`` (CSV fallback if pyarrow is missing),
 ``<out_dir>/<dataset_id>_ingest_report.json`` and ``<out_dir>/<dataset_id>_manifest.json``. The step is skipped
 when the manifest exists and the source checksums match (``--force`` to redo).
+The skip also requires the same ``filters`` / ``location_error`` / ``keep_columns`` settings (``config_sha``).
 """
 from __future__ import annotations
 
@@ -47,7 +52,8 @@ import pandas as pd
 import yaml
 
 from .provenance import code_versions, file_record, now_utc
-from .schema import TRACK_COLUMNS, infer_track_capabilities, read_manifest, write_manifest, describe_missing
+from .schema import (LOCATION_ERROR_COLUMNS, TRACK_COLUMNS, describe_missing, infer_track_capabilities,
+                     read_manifest, write_manifest)
 
 # Movebank CSV export names -> canonical
 MOVEBANK_COLUMNS = {
@@ -59,6 +65,14 @@ MOVEBANK_COLUMNS = {
     "sensor-type": "sensor_type",
     "individual-taxon-canonical-name": "species_src",
     "study-name": "study_name",
+    # Argos / GPS error inputs (naturenet.telemetry.location_error)
+    "argos:lc": "lc_raw",
+    "argos:semi-major": "semi_major_src",
+    "argos:semi-minor": "semi_minor_src",
+    "argos:orientation": "err_orient_src",
+    "argos:error-radius": "err_radius_src",
+    "gps:satellite-count": "n_satellites",
+    "location-error-numerical": "loc_error_src",
 }
 MOVEBANK_FLAGS = ("visible", "manually-marked-outlier", "algorithm-marked-outlier", "import-marked-outlier",
                   "mortality-status")
@@ -84,10 +98,16 @@ def resolve_paths(paths, exclude=None):
     return out, missing
 
 
-def read_source(path, fmt="movebank", columns=None, time_format=None, timezone="UTC"):
-    df = pd.read_csv(path, low_memory=False)
+def read_source(path, fmt="movebank", columns=None, time_format=None, timezone="UTC", src_cfg=None):
+    from .marine_sources import READERS, read_marine
+    if fmt in READERS:
+        df = read_marine(path, fmt, dict(src_cfg or {}, columns=None))
+    else:
+        df = pd.read_csv(path, low_memory=False)
     report = dict(path=path, n_rows_raw=int(len(df)))
-    if fmt == "movebank":
+    if fmt in READERS:
+        pass
+    elif fmt == "movebank":
         flags = {c: df[c] for c in MOVEBANK_FLAGS if c in df.columns}
         df = df.rename(columns={k: v for k, v in MOVEBANK_COLUMNS.items() if k in df.columns})
         for c, v in flags.items():
@@ -99,7 +119,8 @@ def read_source(path, fmt="movebank", columns=None, time_format=None, timezone="
     missing = [c for c in ("uid", "timestamp", "latitude", "longitude") if c not in df.columns]
     if missing:
         raise ValueError(f"{path}: missing required columns {missing} after renaming; have {list(df.columns)[:30]}")
-    ts = pd.to_datetime(df["timestamp"], format=time_format, errors="coerce", utc=False)
+    ts = df["timestamp"] if pd.api.types.is_datetime64_any_dtype(df["timestamp"]) else \
+        pd.to_datetime(df["timestamp"], format=time_format, errors="coerce", utc=False)
     if getattr(ts.dt, "tz", None) is None:
         ts = ts.dt.tz_localize(timezone or "UTC")
     df["timestamp"] = ts.dt.tz_convert("UTC").dt.tz_localize(None)
@@ -142,12 +163,19 @@ def apply_filters(df, filters, report):
         else:
             print(f"WARNING: taxa filter {sorted(keep)} requested but the source has no taxon column "
                   "(set source.reference_csv); no taxon filter applied")
+    if f.get("species") and "species_src" in df:
+        keep = {s.lower() for s in f["species"]}
+        df = _drop(~df["species_src"].astype(str).str.lower().isin(keep), "species")
     if f.get("bounds"):
         (x0, x1), (y0, y1) = f["bounds"]["lon"], f["bounds"]["lat"]
         df = _drop(~df["longitude"].between(x0, x1) | ~df["latitude"].between(y0, y1), "bounds")
     if f.get("time_window"):
         t0, t1 = (pd.Timestamp(t) for t in f["time_window"])
         df = _drop((df["timestamp"] < t0) | (df["timestamp"] > t1), "time_window")
+    if "sensor_type" in df:       # same-second Argos + GPS fixes: keep the GPS one
+        gps_first = ~df["sensor_type"].astype(str).str.lower().str.contains("gps")
+        df = df.assign(_g=gps_first.astype(int)).sort_values(["uid", "timestamp", "_g"], kind="stable").drop(
+            columns="_g")
     dup = df.duplicated(subset=["uid", "timestamp"], keep="first")
     df = _drop(dup, "duplicate_uid_timestamp")
     report["filters"] = steps
@@ -192,7 +220,7 @@ def attach_groups(df, groups):
     return df
 
 
-def canonicalize(df, dataset_id, species):
+def canonicalize(df, dataset_id, species, keep_columns=()):
     df = df.copy()
     df["dataset_id"] = dataset_id
     df["species"] = species if species else df.get("species_src", pd.Series(pd.NA, index=df.index))
@@ -200,6 +228,11 @@ def canonicalize(df, dataset_id, species):
         if c not in df.columns:
             df[c] = pd.NA
     extra = [c for c in df.columns if c not in TRACK_COLUMNS and c.startswith(("flag_", "source_file"))]
+    extra += [c for c in list(LOCATION_ERROR_COLUMNS) + list(keep_columns or ())
+              if c in df.columns and c not in TRACK_COLUMNS and c not in extra]
+    missing_keep = [c for c in keep_columns or () if c not in df.columns]
+    if missing_keep:
+        print(f"WARNING: keep_columns not in source, skipped: {missing_keep}")
     df = df[TRACK_COLUMNS + extra].sort_values(["uid", "timestamp"]).reset_index(drop=True)
     return df
 
@@ -232,17 +265,18 @@ def run(cfg, force=False):
         print(f"WARNING: {did}: no telemetry files available; nothing ingested")
         return None
     files = [file_record(p) for p in paths]
+    cfg_sha = _config_sha(cfg)
     if os.path.exists(man_path) and not force:
         old = read_manifest(man_path)
         if sorted(r["sha256"] for r in old.get("source_files", [])) == sorted(r["sha256"] for r in files) \
-                and os.path.exists(old.get("tracks", "")):
+                and os.path.exists(old.get("tracks", "")) and old.get("config_sha", cfg_sha) == cfg_sha:
             print(f"{did}: up to date ({man_path})")
             return old
     frames, reports = [], []
     for p in paths:
         try:
             d, rep = read_source(p, src.get("format", "movebank"), src.get("columns"), src.get("time_format"),
-                                 src.get("timezone", "UTC"))
+                                 src.get("timezone", "UTC"), src_cfg=src)
         except Exception as e:  # noqa: BLE001 - warn and continue with other files
             print(f"WARNING: could not read {p}: {e}")
             continue
@@ -256,7 +290,11 @@ def run(cfg, force=False):
     report = dict(dataset_id=did, sources=reports, n_rows_raw=int(len(df)))
     df = apply_filters(df, cfg.get("filters"), report)
     df = attach_groups(df, cfg.get("groups"))
-    df = canonicalize(df, did, cfg.get("species"))
+    if cfg.get("location_error") is not None:
+        from .location_error import assign_location_error
+        df, err_summary = assign_location_error(df, cfg["location_error"])
+        report["location_error"] = err_summary
+    df = canonicalize(df, did, cfg.get("species"), cfg.get("keep_columns"))
     tracks = write_tracks(df, os.path.join(out_dir, f"{did}_tracks"))
     caps = infer_track_capabilities(df, cfg.get("capabilities"))
     report.update(n_rows_clean=int(len(df)), n_individuals=int(df["uid"].nunique()),
@@ -270,10 +308,20 @@ def run(cfg, force=False):
                     capabilities=caps.to_dict(), summary={k: report[k] for k in
                                                           ("n_rows_clean", "n_individuals", "n_groups",
                                                            "time_range", "bbox")},
-                    created=now_utc(), code_versions=code_versions())
+                    config_sha=cfg_sha, created=now_utc(), code_versions=code_versions())
+    if "location_error" in report:
+        manifest["location_error"] = report["location_error"]
     write_manifest(man_path, manifest)
     print(f"{did}: {report['n_rows_clean']} fixes, {report['n_individuals']} individuals -> {tracks}")
     return manifest
+
+
+def _config_sha(cfg):
+    import hashlib
+    import json
+    keys = ("filters", "location_error", "keep_columns", "source", "groups", "species")
+    blob = json.dumps({k: cfg.get(k) for k in keys}, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 def main(argv=None):

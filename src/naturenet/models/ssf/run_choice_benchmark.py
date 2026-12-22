@@ -127,7 +127,13 @@ def run(cfg, force=False):
         print("WARNING: no model can be fitted with the columns in the choice table; nothing written")
         return None
     allf = sorted({c for s in models.values() for c in sum(_model_spec(s)[:2], [])})
+    miss_frac = df[allf].isna().mean().sort_values(ascending=False)
+    n_all = df["stratum_id"].nunique()
     df = drop_incomplete_strata(df, allf)
+    if not len(df):
+        print("WARNING: every stratum has a missing feature; nothing fitted. Missing share per feature: "
+              + ", ".join(f"{c}={v:.2f}" for c, v in miss_frac.items() if v > 0))
+        return None
     validate(df, allf)
     gcol = cfg.get("group_col", "group_id")
     if gcol not in df or df[gcol].isna().all():
@@ -149,7 +155,8 @@ def run(cfg, force=False):
         f = clogit.fit(d, cols, l2=l2, offset_col=off)
         coefs += [dict(model=name, feature=c, beta=b, se=s) for c, b, s in zip(cols, f.beta, f.se)]
     pd.DataFrame(coefs).to_csv(os.path.join(od, "coefficients.csv"), index=False)
-    summ = dict(models={}, group_col=gcol, created=now_utc(), code_versions=code_versions())
+    summ = dict(models={}, n_strata_total=int(n_all), n_strata_used=int(df["stratum_id"].nunique()),
+                missing_share={c: float(v) for c, v in miss_frac.items()}, group_col=gcol, created=now_utc(), code_versions=code_versions())
     for name in models:
         s = scores[scores["model"] == name]
         summ["models"][name] = dict(mean_logp=float(s["logp"].mean()), top1=float((s["rank"] == 1).mean()),

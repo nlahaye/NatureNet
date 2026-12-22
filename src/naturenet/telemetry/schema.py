@@ -18,9 +18,12 @@ SCHEMA_VERSION = "0.1"
 TRACK_COLUMNS = ["dataset_id", "species", "uid", "deployment_id", "group_id", "timestamp", "latitude",
                  "longitude", "sensor_type", "source_row"]
 REQUIRED_TRACK_COLUMNS = ["uid", "timestamp", "latitude", "longitude"]
+# Per-fix location error (naturenet.telemetry.location_error), kept when ingest has a `location_error:` block.
+LOCATION_ERROR_COLUMNS = ["lc", "semi_major", "semi_minor", "err_orient", "err_source", "sd_east_m", "sd_north_m"]
 
 CAPABILITIES = ("choice_sets", "georeferenced_locations", "timestamps", "ordered_trajectories",
-                "observed_encounters", "joint_species_tracks", "group_ids", "step_metrics")
+                "observed_encounters", "joint_species_tracks", "group_ids", "step_metrics",
+                "location_error", "dive_records")
 
 # What each workflow needs. Keep in sync with the study plans (naturenet-terrestrial-studies/config/plans).
 WORKFLOW_REQUIREMENTS = {
@@ -35,6 +38,8 @@ WORKFLOW_REQUIREMENTS = {
     # regular-interval step lengths / turning angles (with or without coordinates, e.g. the coordinate-free
     # Washington Predator-Prey Project HMM tables): naturenet.models.hmm.step_hmm
     "fit_step_hmm": ("step_metrics", "ordered_trajectories", "timestamps"),
+    "augment_location_error": ("georeferenced_locations", "timestamps", "location_error"),
+    "dive_analysis": ("dive_records", "timestamps"),
 }
 
 
@@ -52,6 +57,8 @@ class Capabilities:
     joint_species_tracks: bool = False
     group_ids: bool = False
     step_metrics: bool = False
+    location_error: bool = False     # per-fix error ellipse (Argos / GPS / SSM standard errors)
+    dive_records: bool = False       # per-dive table (naturenet.telemetry.dives)
 
     @classmethod
     def from_dict(cls, d):
@@ -97,8 +104,9 @@ def infer_track_capabilities(df, declared=None) -> Capabilities:
     have_t = "timestamp" in df.columns and bool(df["timestamp"].notna().any())
     ordered = have_xy and have_t and bool((df.groupby("uid").size() >= 2).any()) if "uid" in df else False
     have_grp = "group_id" in df.columns and bool(df["group_id"].notna().any())
+    have_err = "semi_major" in df.columns and bool(np.isfinite(df["semi_major"].astype(float)).any())
     inferred = Capabilities(georeferenced_locations=have_xy, timestamps=have_t, ordered_trajectories=ordered,
-                            group_ids=have_grp)
+                            group_ids=have_grp, location_error=have_err)
     if declared is None:
         return inferred
     dec = Capabilities.from_dict(declared)
@@ -108,8 +116,10 @@ def infer_track_capabilities(df, declared=None) -> Capabilities:
         dec_v = getattr(dec, k)
         # data-derived capabilities: the data must support a declared True; others (encounters, joint tracks,
         # choice sets) are only known from documentation, so the declaration stands.
+        if k == "location_error" and k not in (declared or {}):
+            dec_v = inf_v                          # data-derived; no declaration needed
         out[k] = (dec_v and inf_v) if k in ("georeferenced_locations", "timestamps", "ordered_trajectories",
-                                             "group_ids") else dec_v
+                                             "group_ids", "location_error") else dec_v
         if dec_v and not out[k]:
             print(f"WARNING: declared capability {k}=True is not supported by the data; set to False")
     return Capabilities(**out)

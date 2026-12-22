@@ -372,3 +372,35 @@ def test_gap_fill_and_empty_channel(env, caplog):
     pipeline.assemble(cfg, force=True)
     assert "EMPTY" in caplog.text and "snow" in caplog.text
     assert not pd.read_csv(tmp / "out" / "t_scene_index.csv")["complete"].any()
+
+
+def test_dynamic_rebuilds_empty_cache_and_fails_loudly(env, capsys, monkeypatch):
+    _, env = env
+    pipeline.build_dynamic(env)
+    fs = pipeline._cached_dates(env, "ndvi")[1]
+    good = np.load(fs[0])
+    for f in fs:
+        np.save(f, np.full(good.shape, np.nan, np.float32))          # what the unfixed code left behind
+    # an unpatched grid.py (count all NaN for coarse rasters) must not empty the channel either
+    real = pipeline.aggregate_raster
+    monkeypatch.setattr(pipeline, "aggregate_raster", lambda *a, **k: {
+        s: (np.full_like(v, np.nan) if s == "count" else np.where(v == v, v, np.nan))
+        for s, v in real(*a, **k).items()})
+    pipeline.build_dynamic(env, channel="ndvi")
+    assert np.isfinite(np.load(fs[0])).any()
+    pipeline.check_dynamic(env)
+    assert "on the grid" in capsys.readouterr().out
+
+    def boom(*a, **k):
+        raise OSError("cannot read")
+    monkeypatch.setattr(pipeline, "aggregate_raster", boom)
+    with pytest.raises(SystemExit, match="failed to read"):
+        pipeline.build_dynamic(env, channel="ndvi", force=True)
+    assert not os.path.exists(fs[0])                                  # not cached as an empty raster
+
+
+def test_scene_stack_without_complete_scenes(tmp_path):
+    pd.DataFrame(dict(t=[0], date=["2017-01-01"], path=["x"], complete=[False])).to_csv(tmp_path / "i.csv", index=False)
+    (tmp_path / "m.json").write_text("{}")
+    with pytest.raises(ValueError, match="none of the 1 scenes"):
+        SceneStack(tmp_path / "i.csv", tmp_path / "m.json")

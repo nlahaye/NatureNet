@@ -9,6 +9,7 @@ Local rasters -> terrestrial environment scenes.
     python -m naturenet.environment.terrestrial_env.pipeline roads       --config canada_env.yaml
     python -m naturenet.environment.terrestrial_env.pipeline assemble  --config canada_env.yaml
     python -m naturenet.environment.terrestrial_env.pipeline all       --config canada_env.yaml
+    python -m naturenet.environment.terrestrial_env.pipeline check     --config canada_env.yaml   # why is ndvi empty?
 
 Config::
 
@@ -76,6 +77,7 @@ import json
 import logging
 import os
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -230,7 +232,23 @@ def _pair_qa(files, qa_files):
     return out
 
 
+def _is_empty(path):
+    """True for a cached raster without one valid cell (or an unreadable one)."""
+    try:
+        return not np.isfinite(np.load(path)).any()
+    except Exception:  # noqa: BLE001 - truncated file
+        return True
+
+
+def _valid_count(a):
+    """Valid pixels per cell; an interpolated coarse raster without a usable count gets 1 wherever it has a value."""
+    c = a["count"]
+    return np.where(np.isfinite(c), c, np.isfinite(a["sum"]).astype(c.dtype))
+
+
 def build_dynamic(cfg, channel=None, year=None, force=False):
+    """Cache one raster per (channel, date). Cached rasters without any valid cell are rebuilt; a date whose files all
+    fail to read is not cached. Exits with an error when files were processed but no raster has a valid cell."""
     grid = make_grid(cfg)
     dyn = cfg.get("dynamic") or {}
     chans = [channel] if channel else list(dyn)
@@ -250,7 +268,7 @@ def build_dynamic(cfg, channel=None, year=None, force=False):
             by_date.setdefault(parse_date(f), []).append(f)       # several tiles per date are mosaicked
         for d, fs in sorted(by_date.items()):
             cp = cache_path(cfg, ch, d)
-            if os.path.exists(cp) and not force:
+            if os.path.exists(cp) and not force and not _is_empty(cp):
                 continue
             jobs.append((ch, spec, d, fs, qa, cp))
     log.info("dynamic: %d (channel, date) rasters to aggregate", len(jobs))
@@ -270,6 +288,7 @@ def build_dynamic(cfg, channel=None, year=None, force=False):
         def func(x):
             return np.where((x >= lo) & (x <= hi), x * scale + off, np.nan)
         s, n = np.zeros(grid.shape), np.zeros(grid.shape)
+        n_read = 0
         for f in fs:
             tmp = None
             try:
@@ -277,22 +296,103 @@ def build_dynamic(cfg, channel=None, year=None, force=False):
                 if qa.get(f):
                     tmp = src = _masked_tmp(f, qa[f], spec.get("qa_good", [0]), work)
                 a = aggregate_raster(src, grid, func=func, stats=("sum", "count"))
-                ok = a["count"] > 0
+                c = _valid_count(a)
+                ok = c > 0
                 s[ok] += a["sum"][ok]
-                n[ok] += a["count"][ok]
+                n[ok] += c[ok]
+                n_read += 1
             except Exception as e:  # noqa: BLE001
                 log.warning("%s %s: %s failed: %s", ch, d.date(), f, e)
             finally:
                 if tmp and os.path.exists(tmp):
                     os.remove(tmp)
         with np.errstate(invalid="ignore", divide="ignore"):
-            _save_npy(cp, np.where(n > 0, s / n, np.nan))
-        return ch, d
+            if n_read:
+                _save_npy(cp, np.where(n > 0, s / n, np.nan))
+            elif os.path.exists(cp):
+                os.remove(cp)                      # an old empty raster: leave nothing, so a rerun retries it
+        return ch, d, n_read, float((n > 0).mean())
 
+    res = {}
     with ThreadPoolExecutor(max_workers=int(cfg.get("workers", 4))) as ex:
-        for ch, d in ex.map(one, jobs):
-            log.info("cached %s %s", ch, d.date())
+        for ch, d, n_read, share in ex.map(one, jobs):
+            log.info("%s %s %s: %.0f%% of cells valid", "cached" if n_read else "NOT cached (every file failed)", ch,
+                     d.date(), 100 * share)
+            res.setdefault(ch, []).append((n_read, share))
+    bad = []
+    for ch, v in res.items():
+        n_fail, n_empty = sum(k == 0 for k, _ in v), sum(k > 0 and x == 0 for k, x in v)
+        log.info("%s: %d dates processed, %d failed to read, %d without a valid cell, mean valid share %.2f", ch, len(v),
+                 n_fail, n_empty, np.mean([x for _, x in v]))
+        if n_fail + n_empty == len(v) and len(v) > 1:      # a single fully clouded date is normal
+            bad.append(f"{ch}: {n_fail} of {len(v)} dates failed to read, {n_empty} have no valid cell")
+    if bad:
+        raise SystemExit("ERROR: no usable raster produced (" + "; ".join(bad) + "). Diagnose with: python -m "
+                         "naturenet.environment.terrestrial_env.pipeline check -y <this config>")
     return len(jobs)
+
+
+def check_dynamic(cfg, channel=None):
+    """Print, per dynamic channel, what is on disk and how many valid cells survive each step for one middle date.
+    Writes nothing except a temporary QA-masked raster."""
+    import inspect
+    import tempfile
+
+    import rasterio
+    from naturenet.environment.cmems_env import grid as gmod
+    grid = make_grid(cfg)
+    src = inspect.getsource(gmod._interp_coarse_raster)
+    print(f"pipeline.py : {__file__}\ngrid.py     : {gmod.__file__}")
+    print(f"grid.py fix : count for coarse rasters {'yes' if 'isfinite(v)' in src else 'NO'}, "
+          f"padding without boundless reads {'yes' if 'boundless=True' not in src else 'NO'}")
+    print(f"rasterio {rasterio.__version__}, GDAL {rasterio.__gdal_version__}; grid {grid.shape}, {grid.res} deg")
+    for ch, spec in (cfg.get("dynamic") or {}).items():
+        if channel and ch != channel:
+            continue
+        found = _glob(spec["paths"])
+        files = [f for f in found if parse_date(f) is not None]
+        qa_files = _glob(spec["qa_paths"]) if spec.get("qa_paths") else []
+        _, cf = _cached_dates(cfg, ch)
+        some = cf[:: max(1, len(cf) // 20)]
+        print(f"\n[{ch}] {len(found)} files ({len(files)} with a date), {len(qa_files)} QA files; {len(cf)} cached rasters, "
+              f"{sum(_is_empty(f) for f in some)} of {len(some)} sampled are empty")
+        if some:
+            print(f"  newest cached raster written {pd.Timestamp(max(os.path.getmtime(f) for f in cf), unit='s')} UTC")
+        if not files:
+            continue
+        f = files[len(files) // 2]
+        q = _pair_qa([f], qa_files).get(f)
+        print(f"  file: {f}\n  QA  : {q}")
+        try:
+            with rasterio.open(f) as r:
+                x = r.read(1)
+                print(f"  raw : {r.dtypes[0]} {x.shape} nodata={r.nodata} crs={r.crs} pixel={r.transform.a:.6f} "
+                      f"bounds={tuple(round(b, 3) for b in r.bounds)} min={np.nanmin(x)} max={np.nanmax(x)}")
+                ok = np.isfinite(x) & (x != r.nodata if r.nodata is not None else True)
+                print(f"  not nodata      : {ok.mean():.2f}")
+                floating = np.issubdtype(x.dtype, np.floating)
+            lo, hi = spec.get("valid_range", (-np.inf, np.inf))
+            k = float(spec.get("scale", 1.0)) if floating and spec.get("scale_if_integer", True) else 1.0
+            o = float(spec.get("offset", 0.0)) if k != 1.0 else 0.0
+            ok &= (x >= lo * k + o) & (x <= hi * k + o)
+            print(f"  + valid range   : {ok.mean():.2f}")
+            src_p = f
+            with tempfile.TemporaryDirectory() as td:
+                if q:
+                    with rasterio.open(q) as r:
+                        qa = r.read(1)
+                    v, n = np.unique(qa, return_counts=True)
+                    print("  QA codes        : " + ", ".join(f"{a}={b / qa.size:.2f}" for a, b in zip(v, n))
+                          + f"; kept {spec.get('qa_good', [0])}")
+                    print(f"  + QA            : {(ok & np.isin(qa, spec.get('qa_good', [0]))).mean():.2f}")
+                    src_p = _masked_tmp(f, q, spec.get("qa_good", [0]), td)
+                a = aggregate_raster(src_p, grid, stats=("sum", "count"),
+                                     func=lambda z: np.where((z >= lo * k + o) & (z <= hi * k + o), z, np.nan))
+            print(f"  on the grid     : {(_valid_count(a) > 0).mean():.2f}")
+        except Exception:  # noqa: BLE001 - this is the diagnosis
+            import traceback
+            print("  FAILED here:")
+            traceback.print_exc(file=sys.stdout)
 
 
 # ------------------------------------------------------------------------------------------------ land cover
@@ -970,7 +1070,7 @@ def _write_outputs(cfg, grid, order, static_names, rows, t0, fillv, info, finger
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("stage", choices=["static", "dynamic", "landcover", "epochs", "disturbance", "roads", "assemble",
-                                      "all"])
+                                      "all", "check"])
     ap.add_argument("--config", "-y", required=True)
     ap.add_argument("--channel")
     ap.add_argument("--year", type=int)
@@ -979,6 +1079,9 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     with open(a.config) as f:
         cfg = yaml.safe_load(f)
+    if a.stage == "check":
+        check_dynamic(cfg, a.channel)
+        return
     if a.stage in ("static", "all"):
         build_static(cfg, a.force)
     if a.stage in ("dynamic", "all"):
