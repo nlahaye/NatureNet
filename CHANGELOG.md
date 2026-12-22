@@ -6,7 +6,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- `aggregate_raster`: rasters that are both projected and about as coarse as the grid no longer fail ("WarpedVRT does not
+  permit boundless reads"); this stopped the Washington roads layer.
+- `collect_results`: name lists of up to 40 entries are printed instead of only counted.
 - `env_data_format` creates its `out_dir`; a fresh `env_clusters/` folder stopped the first run.
+- `telemetry.steps rdata`: accepts `mdData_smr` / `crwOut_MD_smr` table names, `scale()` matrix columns and POSIXct
+  seconds (read as 1970 before); fails when no table matches; `rdata` declared in the `terrestrial` extra.
 
 ### Added
 - `naturenet.environment.preprocess_summary`: summary and go / no-go checks of movement preprocessing runs.
