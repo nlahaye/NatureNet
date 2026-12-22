@@ -339,3 +339,36 @@ def test_roads_rebuild_on_config_change(footprint):
     assert os.path.getmtime(out) > t0                        # filter changed: rebuilt
     _, ch, _ = _scene(tmp, "2010-12-30")
     assert not any(c.startswith("_") for c in ch)
+
+
+def test_fine_grid_keeps_coarse_dynamic_channels(env):
+    """Target cells about as small as the source pixels (Washington): NDVI and snow must not come out empty."""
+    tmp, cfg = env
+    c = json.loads(json.dumps(cfg))
+    c.update(out_dir=str(tmp / "o2"), work_dir=str(tmp / "w2"))
+    c["grid"]["res_deg"] = RES
+    p = tmp / "c2.yaml"
+    yaml.safe_dump(c, open(p, "w"))
+    pipeline.main(["all", "--config", str(p)])
+    cv = pd.read_csv(tmp / "o2" / "t_channel_coverage.csv")
+    assert (cv["ndvi"] > 0.8).all() and (cv["snow"] > 0.9).all()
+    empty = [k for k in cv.columns[1:-1] if (cv[k] == 0).all()]
+    assert empty == ["ruggedness"]                          # needs > 1 DEM pixel per cell; this DEM has exactly one
+
+
+def test_gap_fill_and_empty_channel(env, caplog):
+    tmp, cfg = env
+    d = pd.DatetimeIndex(["2010-01-01", "2010-01-03", "2010-01-05"])
+    fs = []
+    for k, v in enumerate(([1, 1, 1], [np.nan, 2, 2], [np.nan, np.nan, 3])):
+        fs.append(str(tmp / f"g{k}.npy"))
+        np.save(fs[-1], np.array(v, np.float32))
+    assert np.allclose(pipeline._latest_valid(d, fs, pd.Timestamp("2010-01-05"), 8), [1, 2, 3])
+    r = pipeline._latest_valid(d, fs, pd.Timestamp("2010-01-05"), 3)
+    assert np.isnan(r[0]) and r[1] == 2                     # older than max_age_days: stays missing
+    assert np.allclose(pipeline._latest_valid(d, fs, pd.Timestamp("2010-01-02"), 8), 1)   # never a later date
+    for f in (tmp / "work" / "cache" / "snow").glob("*.npy"):
+        np.save(f, np.full_like(np.load(f), np.nan))
+    pipeline.assemble(cfg, force=True)
+    assert "EMPTY" in caplog.text and "snow" in caplog.text
+    assert not pd.read_csv(tmp / "out" / "t_scene_index.csv")["complete"].any()

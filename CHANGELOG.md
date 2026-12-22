@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- `aggregate_raster`: rasters coarser than 0.75 of a grid cell returned an all-NaN `count`, so `terrestrial_env` cached
+  NDVI and snow as entirely empty on the ~250 m Washington grid (Canada's 0.01 deg grid is unaffected). Delete
+  `work/cache/{ndvi,snow}` and rerun after updating.
+- `terrestrial_env` writes `<tag>_channel_coverage.csv`, warns about channels that are empty in every scene and marks
+  those scenes incomplete; `dynamic.<ch>.gap_fill` fills cloud gaps with the newest earlier value within `max_age_days`.
+- `step_hmm` drops covariates missing at every fix with a warning (they were fitted as constants) and records the
+  missing share; `run_choice_benchmark` names the missing features when no choice set is complete.
 - `terrestrial_env` roads: a set may list several `sources` (paths, layer_pattern, where each), e.g. TIGER + BC Digital
   Road Atlas; the bbox filter now works for files in projected CRSs (BC Albers) and Z geometries are dropped to 2-D.
   `roads.npz` stores a signature of the road config and files and is rebuilt when either changes (first run after

@@ -75,3 +75,14 @@ def test_missing_manifest_and_covariates_warn(tmp_path, capsys):
     cfg["subsets"]["sim_smr"]["trans"] = ["X", "NOT_THERE"]
     s = step_hmm.run(cfg, "sim_smr")
     assert "NOT_THERE" in capsys.readouterr().out and s["models"]["covariates"]["heldout_ll_per_step"] is None
+
+
+def test_empty_covariate_dropped_with_warning(tmp_path, capsys):
+    df = simulate(n_animals=4, n_tracks=1, T=80)
+    df["ndvi"] = np.nan
+    cfg = _cfg(tmp_path, df, models=["covariates"], n_folds=1, max_iter=30)
+    cfg["subsets"]["sim_smr"]["trans"] = ["X", "ndvi"]
+    s = step_hmm.run(cfg, "sim_smr")
+    fit = json.load(open(tmp_path / "out" / "sim_smr" / "fit_covariates.json"))
+    assert fit["trans"] == ["(Intercept)", "X"] and s["covariate_missing_share"] == {"X": 0.0, "ndvi": 1.0}
+    assert "missing at every fix" in capsys.readouterr().out
