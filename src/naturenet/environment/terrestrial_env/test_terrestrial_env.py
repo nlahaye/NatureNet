@@ -299,3 +299,76 @@ def test_landcover_product_template_nodata(tmp_path):
     legacy = dict(cfg, landcover=dict(cfg["landcover"], product=None))
     assert pipeline._load_landcover(legacy) == {}                    # flat legacy dir is separate
     assert pipeline.select_epoch([2001, 2003], 2002, "latest_before") == 2001
+
+
+def test_road_sources_projected(tmp_path):
+    """Several sources per road set, each with its own filter; a projected (BC Albers) file is clipped correctly."""
+    import geopandas as gpd
+    from shapely.geometry import LineString
+    from naturenet.environment.terrestrial_env.pipeline import _road_frames, road_sources
+    a = gpd.GeoDataFrame({"MTFCC": ["S1400", "S1710"]}, geometry=[LineString([(-118, 48.5), (-118, 48.9)]),
+                         LineString([(-118.2, 48.5), (-118.2, 48.9)])], crs="EPSG:4269")
+    b = gpd.GeoDataFrame({"RD_CLASS": ["local", "trail"]}, geometry=[LineString([(-118, 49.05), (-117.9, 49.15)]),
+                         LineString([(-118.1, 49.05), (-118.1, 49.15)])], crs="EPSG:4326").to_crs("EPSG:3005")
+    a.to_file(tmp_path / "tl_roads.shp")
+    b.to_file(tmp_path / "dra.gpkg", layer="DGTL_ROAD_ATLAS_MPAR_SP")
+    rs = dict(sources=[dict(paths=[str(tmp_path / "tl_*.shp")], where="MTFCC <> 'S1710'"),
+                       dict(paths=[str(tmp_path / "dra.gpkg")], layer_pattern="MPAR", where="RD_CLASS <> 'trail'")],
+              _crs="EPSG:5070")
+    assert len(road_sources(rs)) == 2 and len(road_sources(dict(paths=["x"]))) == 1
+    frames = _road_frames(rs, (-118.5, 48.4, -117.5, 49.3))
+    assert [len(f) for f in frames] == [1, 1]
+    assert sum(len(f) for f in _road_frames(rs, (-120.5, 48.4, -120.0, 49.3))) == 0   # bbox excludes both
+
+
+
+def test_roads_rebuild_on_config_change(footprint):
+    """roads.npz is reused while the road config and files are unchanged and rebuilt when a filter changes; the
+    signature is never a scene channel."""
+    import copy
+    import time
+    tmp, cfg = footprint
+    cfg = copy.deepcopy(cfg)
+    out = os.path.join(cfg["work_dir"], "roads.npz")
+    t0 = os.path.getmtime(out)
+    assert "_signature" not in pipeline.build_roads(cfg)
+    assert os.path.getmtime(out) == t0                       # unchanged: reused
+    time.sleep(1.1)
+    cfg["roads"]["sets"]["major"]["where"] = "ROADCLASS = 'Local'"
+    pipeline.build_roads(cfg)
+    assert os.path.getmtime(out) > t0                        # filter changed: rebuilt
+    _, ch, _ = _scene(tmp, "2010-12-30")
+    assert not any(c.startswith("_") for c in ch)
+
+
+def test_fine_grid_keeps_coarse_dynamic_channels(env):
+    """Target cells about as small as the source pixels (Washington): NDVI and snow must not come out empty."""
+    tmp, cfg = env
+    c = json.loads(json.dumps(cfg))
+    c.update(out_dir=str(tmp / "o2"), work_dir=str(tmp / "w2"))
+    c["grid"]["res_deg"] = RES
+    p = tmp / "c2.yaml"
+    yaml.safe_dump(c, open(p, "w"))
+    pipeline.main(["all", "--config", str(p)])
+    cv = pd.read_csv(tmp / "o2" / "t_channel_coverage.csv")
+    assert (cv["ndvi"] > 0.8).all() and (cv["snow"] > 0.9).all()
+    empty = [k for k in cv.columns[1:-1] if (cv[k] == 0).all()]
+    assert empty == ["ruggedness"]                          # needs > 1 DEM pixel per cell; this DEM has exactly one
+
+
+def test_gap_fill_and_empty_channel(env, caplog):
+    tmp, cfg = env
+    d = pd.DatetimeIndex(["2010-01-01", "2010-01-03", "2010-01-05"])
+    fs = []
+    for k, v in enumerate(([1, 1, 1], [np.nan, 2, 2], [np.nan, np.nan, 3])):
+        fs.append(str(tmp / f"g{k}.npy"))
+        np.save(fs[-1], np.array(v, np.float32))
+    assert np.allclose(pipeline._latest_valid(d, fs, pd.Timestamp("2010-01-05"), 8), [1, 2, 3])
+    r = pipeline._latest_valid(d, fs, pd.Timestamp("2010-01-05"), 3)
+    assert np.isnan(r[0]) and r[1] == 2                     # older than max_age_days: stays missing
+    assert np.allclose(pipeline._latest_valid(d, fs, pd.Timestamp("2010-01-02"), 8), 1)   # never a later date
+    for f in (tmp / "work" / "cache" / "snow").glob("*.npy"):
+        np.save(f, np.full_like(np.load(f), np.nan))
+    pipeline.assemble(cfg, force=True)
+    assert "EMPTY" in caplog.text and "snow" in caplog.text
+    assert not pd.read_csv(tmp / "out" / "t_scene_index.csv")["complete"].any()

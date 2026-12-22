@@ -153,3 +153,14 @@ def test_choice_table_loose_headers_and_missing_context(tmp_path, capsys):
     assert "grassland" in capsys.readouterr().out                # missing feature: warned and dropped, not fatal
     man = json.load(open(tmp_path / "out" / "z_manifest.json"))
     assert man["dropped_columns"] == ["grassland"] and man["features"] == ["step_length"]
+
+
+def test_benchmark_empty_feature_names_it(tmp_path, capsys):
+    df = synth_choices(n_strata=30)
+    df["ndvi"] = np.nan
+    df.to_csv(tmp_path / "c.csv", index=False)
+    write_manifest(tmp_path / "m.json", dict(dataset_id="s", choices=str(tmp_path / "c.csv"),
+                                             capabilities=dict(choice_sets=True)))
+    assert run_choice_benchmark.run(dict(manifest=str(tmp_path / "m.json"), group_col="group_id",
+                                         models=dict(a=["x1", "ndvi"]), out_dir=str(tmp_path / "b"))) is None
+    assert "ndvi=1.00" in capsys.readouterr().out and not (tmp_path / "b" / "benchmark_summary.json").exists()

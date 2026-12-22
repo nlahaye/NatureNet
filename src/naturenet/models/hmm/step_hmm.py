@@ -347,6 +347,13 @@ def run(cfg, subset, force=False):
     if missing:
         print(f"WARNING: {subset}: transition covariates {missing} not in the step table; dropped from 'covariates'")
         spec = dict(spec, trans=[c for c in spec.get("trans", []) if c in df.columns])
+    share = {c: float(df[c].isna().mean()) for c in spec.get("trans", [])}
+    empty = [c for c, v in share.items() if v == 1.0]
+    if empty:                                 # would otherwise be fitted silently as a constant
+        print(f"WARNING: {subset}: transition covariates {empty} are missing at every fix; dropped from 'covariates'")
+        spec = dict(spec, trans=[c for c in spec["trans"] if c not in empty])
+    if any(v > 0 for v in share.values()):
+        print(f"{subset}: share of fixes missing each covariate (set to its mean): {share}")
     if df["step_m"].notna().sum() < 50:
         print(f"WARNING: {subset}: only {int(df['step_m'].notna().sum())} steps; nothing fitted")
         return None
@@ -354,7 +361,8 @@ def run(cfg, subset, force=False):
     k = int(cfg.get("n_folds", 5))
     seed = int(cfg.get("seed", 0))
     summary = dict(subset=subset, dataset=spec["dataset"], n_steps=int(df["step_m"].notna().sum()),
-                   n_animals=int(df["uid"].nunique()), n_tracks=int(df["track_id"].nunique()), models={})
+                   n_animals=int(df["uid"].nunique()), n_tracks=int(df["track_id"].nunique()),
+                   covariate_missing_share=share, models={})
     for name in cfg.get("models", ["iid", "null", "covariates"]):
         name = "null" if name is None else name      # YAML reads a bare null as None
         ms = model_spec(name, spec)
