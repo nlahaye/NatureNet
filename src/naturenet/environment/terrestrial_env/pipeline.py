@@ -48,6 +48,9 @@ Config::
       years_since: {harvest: 30, fire: 30}                               # cap (years) when none in record
     roads:                                      # vector roads -> distance (km) and road-pixel fraction (static)
       sets: {all: {paths: [/data/.../nrn_rrn_ab_*.gpkg, /data/.../nrn_rrn_bc_*.gpkg], layer_pattern: ROADSEG}}
+      # or several sources per set, each with its own layer / attribute filter (e.g. TIGER + BC Digital Road Atlas):
+      #   sets: {major: {sources: [{paths: [.../tl_*_roads.shp], where: "MTFCC IN ('S1100', 'S1200')"},
+      #                            {paths: [.../dgtl_road_atlas.gdb], layer_pattern: MPAR, where: "RD_CLASS = 'highway'"}]}}
       crs: EPSG:3978                            # metric CRS for the distance transform
       res_m: 250
       buffer_km: 25
@@ -582,23 +585,52 @@ def disturbance_features(cfg, t_year, cache):
 
 
 # ------------------------------------------------------------------------------------------------ roads
+def road_sources(rs):
+    """A road set's sources: ``sources: [{paths, layer_pattern, where}, ...]`` or the flat single-source form."""
+    if rs.get("sources"):
+        return [dict(s) for s in rs["sources"]]
+    return [{k: rs.get(k) for k in ("paths", "layer_pattern", "where")}]
+
+
 def _road_frames(rs, bbox_ll):
     import geopandas as gpd
     import pyogrio
+    import shapely
+    from shapely.geometry import box
+    # a GeoSeries (not a tuple) so files in a projected CRS (e.g. BC Albers, EPSG:3005) are filtered correctly
+    bb = gpd.GeoSeries([box(*bbox_ll)], crs="EPSG:4326")
     frames = []
-    for p in _glob(rs.get("paths", [])):
-        try:
-            layers = [l[0] for l in pyogrio.list_layers(p)]
-            pat = rs.get("layer_pattern")
-            use = [l for l in layers if not pat or pat.lower() in l.lower()] or ([] if pat else layers[:1])
-            if not use:
-                log.warning("roads %s: no layer matches %s (layers: %s)", p, pat, layers)
-            for l in use:
-                g = gpd.read_file(p, layer=l, bbox=tuple(bbox_ll), where=rs.get("where"))
-                frames.append(g[["geometry"]].to_crs(rs.get("_crs")))
-        except Exception as e:  # noqa: BLE001 - warn and continue
-            log.warning("roads %s failed: %s", p, e)
+    for src in road_sources(rs):
+        for p in _glob(src.get("paths") or []):
+            try:
+                layers = [l[0] for l in pyogrio.list_layers(p)]
+                pat = src.get("layer_pattern")
+                use = [l for l in layers if not pat or pat.lower() in l.lower()] or ([] if pat else layers[:1])
+                if not use:
+                    log.warning("roads %s: no layer matches %s (layers: %s)", p, pat, layers)
+                for l in use:
+                    g = gpd.read_file(p, layer=l, bbox=bb, where=src.get("where"))
+                    g = g[["geometry"]].to_crs(rs.get("_crs"))
+                    g["geometry"] = shapely.force_2d(g.geometry.values)
+                    log.info("roads %s [%s]: %d features", os.path.basename(p.rstrip("/")), l, len(g))
+                    frames.append(g)
+            except Exception as e:  # noqa: BLE001 - warn and continue
+                log.warning("roads %s failed: %s", p, e)
     return frames
+
+
+def _roads_signature(spec):
+    """Hash of the roads config and of every matched source file (name, size, mtime)."""
+    import hashlib
+    files = []
+    for rs in (spec.get("sets") or {}).values():
+        for src in road_sources(rs):
+            for p in sorted(glob.glob(os.path.expanduser(str(q))) for q in (src.get("paths") or [])):
+                for f in p:
+                    st = os.stat(f)
+                    files.append(f"{f}:{st.st_size}:{int(st.st_mtime)}")
+    blob = json.dumps(dict(spec=spec, files=sorted(set(files))), sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode()).hexdigest()
 
 
 def build_roads(cfg, force=False):
@@ -612,9 +644,13 @@ def build_roads(cfg, force=False):
     out = os.path.join(cfg["work_dir"], "roads.npz")
     if not spec:
         return {}
+    sig = _roads_signature(spec)
     if os.path.exists(out) and not force:
-        log.info("roads exist: %s", out)
-        return dict(np.load(out))
+        old = dict(np.load(out))
+        if str(old.pop("_signature", "")) == sig:
+            log.info("roads exist: %s", out)
+            return old
+        log.info("road sources or filters changed since %s was written: rebuilding", out)
     import rasterio
     from rasterio import features
     from rasterio.transform import from_origin
@@ -661,7 +697,7 @@ def build_roads(cfg, force=False):
                                                        stats=("mean",))["mean"].astype(np.float32)
         log.info("roads %s: %d geometries", name, len(geoms))
     if complete:
-        np.savez(out, **layers)
+        np.savez(out, _signature=np.array(sig), **layers)
     else:
         log.warning("roads incomplete: %s not written, so a rerun retries the missing sets", out)
     return layers
@@ -761,7 +797,8 @@ def assemble(cfg, force=False):
     dist_names = disturbance_channels(cfg.get("disturbance") or {})
     dist_cache = {}
     roads_p = os.path.join(cfg["work_dir"], "roads.npz")
-    roads = dict(np.load(roads_p)) if os.path.exists(roads_p) else {}
+    roads = ({k: v for k, v in np.load(roads_p).items() if not k.startswith("_")} if os.path.exists(roads_p)
+             else {})
     for name in ((cfg.get("roads") or {}).get("sets") or {}):
         for c in (f"road_dist_km_{name}", f"road_frac_{name}"):
             if c not in roads:

@@ -299,3 +299,43 @@ def test_landcover_product_template_nodata(tmp_path):
     legacy = dict(cfg, landcover=dict(cfg["landcover"], product=None))
     assert pipeline._load_landcover(legacy) == {}                    # flat legacy dir is separate
     assert pipeline.select_epoch([2001, 2003], 2002, "latest_before") == 2001
+
+
+def test_road_sources_projected(tmp_path):
+    """Several sources per road set, each with its own filter; a projected (BC Albers) file is clipped correctly."""
+    import geopandas as gpd
+    from shapely.geometry import LineString
+    from naturenet.environment.terrestrial_env.pipeline import _road_frames, road_sources
+    a = gpd.GeoDataFrame({"MTFCC": ["S1400", "S1710"]}, geometry=[LineString([(-118, 48.5), (-118, 48.9)]),
+                         LineString([(-118.2, 48.5), (-118.2, 48.9)])], crs="EPSG:4269")
+    b = gpd.GeoDataFrame({"RD_CLASS": ["local", "trail"]}, geometry=[LineString([(-118, 49.05), (-117.9, 49.15)]),
+                         LineString([(-118.1, 49.05), (-118.1, 49.15)])], crs="EPSG:4326").to_crs("EPSG:3005")
+    a.to_file(tmp_path / "tl_roads.shp")
+    b.to_file(tmp_path / "dra.gpkg", layer="DGTL_ROAD_ATLAS_MPAR_SP")
+    rs = dict(sources=[dict(paths=[str(tmp_path / "tl_*.shp")], where="MTFCC <> 'S1710'"),
+                       dict(paths=[str(tmp_path / "dra.gpkg")], layer_pattern="MPAR", where="RD_CLASS <> 'trail'")],
+              _crs="EPSG:5070")
+    assert len(road_sources(rs)) == 2 and len(road_sources(dict(paths=["x"]))) == 1
+    frames = _road_frames(rs, (-118.5, 48.4, -117.5, 49.3))
+    assert [len(f) for f in frames] == [1, 1]
+    assert sum(len(f) for f in _road_frames(rs, (-120.5, 48.4, -120.0, 49.3))) == 0   # bbox excludes both
+
+
+
+def test_roads_rebuild_on_config_change(footprint):
+    """roads.npz is reused while the road config and files are unchanged and rebuilt when a filter changes; the
+    signature is never a scene channel."""
+    import copy
+    import time
+    tmp, cfg = footprint
+    cfg = copy.deepcopy(cfg)
+    out = os.path.join(cfg["work_dir"], "roads.npz")
+    t0 = os.path.getmtime(out)
+    assert "_signature" not in pipeline.build_roads(cfg)
+    assert os.path.getmtime(out) == t0                       # unchanged: reused
+    time.sleep(1.1)
+    cfg["roads"]["sets"]["major"]["where"] = "ROADCLASS = 'Local'"
+    pipeline.build_roads(cfg)
+    assert os.path.getmtime(out) > t0                        # filter changed: rebuilt
+    _, ch, _ = _scene(tmp, "2010-12-30")
+    assert not any(c.startswith("_") for c in ch)

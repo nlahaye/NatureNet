@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- `terrestrial_env` roads: a set may list several `sources` (paths, layer_pattern, where each), e.g. TIGER + BC Digital
+  Road Atlas; the bbox filter now works for files in projected CRSs (BC Albers) and Z geometries are dropped to 2-D.
+  `roads.npz` stores a signature of the road config and files and is rebuilt when either changes (first run after
+  this update rebuilds it once).
 - `aggregate_raster`: rasters that are both projected and about as coarse as the grid no longer fail ("WarpedVRT does not
   permit boundless reads"); this stopped the Washington roads layer.
 - `collect_results`: name lists of up to 40 entries are printed instead of only counted.
