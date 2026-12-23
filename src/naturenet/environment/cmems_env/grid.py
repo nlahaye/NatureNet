@@ -215,12 +215,16 @@ def aggregate_raster(path, grid, band=1, func=None, stats=("mean",), strip_rows=
 
 
 def _interp_coarse_raster(src, grid, band, func, nodata, stats, out):
-    from rasterio.windows import from_bounds
+    from rasterio.windows import Window, from_bounds
     m = 2 * abs(src.transform.a)
     win = from_bounds(grid.lon_min - m, grid.lat_min - m, grid.lon_max + m, grid.lat_max + m, src.transform)
     win = win.round_offsets(op="floor").round_lengths(op="ceil")
-    x = src.read(band, window=win, boundless=True, fill_value=nodata if nodata is not None else np.nan)
-    x = x.astype(np.float32)
+    # pad by hand: a WarpedVRT (any source that is not EPSG:4326) refuses boundless reads
+    c0, r0, w, h = (int(v) for v in (win.col_off, win.row_off, win.width, win.height))
+    x = np.full((h, w), np.nan if nodata is None else nodata, np.float32)
+    i0, i1, j0, j1 = max(r0, 0), min(r0 + h, src.height), max(c0, 0), min(c0 + w, src.width)
+    if i1 > i0 and j1 > j0:
+        x[i0 - r0:i1 - r0, j0 - c0:j1 - c0] = src.read(band, window=Window(j0, i0, j1 - j0, i1 - i0))
     if nodata is not None:
         x[x == nodata] = np.nan
     if func is not None:
@@ -230,7 +234,10 @@ def _interp_coarse_raster(src, grid, band, func, nodata, stats, out):
     lat = wt.f + (np.arange(x.shape[0]) + 0.5) * wt.e
     v = Regridder(lon, lat, grid, method="linear")(x)
     for s in stats:
-        out[s] = v if s in ("mean", "sum") else np.full(grid.shape, np.nan, np.float32)
+        if s == "count":          # one interpolated value per valid cell, so callers' `count > 0` keeps it
+            out[s] = np.isfinite(v).astype(np.float32)
+        else:
+            out[s] = v if s in ("mean", "sum") else np.full(grid.shape, np.nan, np.float32)
     return out
 
 

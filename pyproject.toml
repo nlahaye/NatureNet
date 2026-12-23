@@ -10,7 +10,7 @@ dependencies = ["local-launcher>=1.0", "pyyaml", "numpy", "scipy", "pandas"]
 [project.optional-dependencies]
 env = ["xarray", "zarr<3", "rasterio", "copernicusmarine>=2.1", "sparse", "numcodecs", "h5netcdf"]
 irl = ["jax", "optax", "flax", "ssm @ git+https://github.com/nlahaye/ssm@master"]
-terrestrial = ["rasterio", "zarr<3", "numcodecs", "pyarrow", "matplotlib", "scipy", "geopandas", "pyogrio"]   # telemetry, terrestrial_env (roads), sim
+terrestrial = ["rasterio", "zarr<3", "numcodecs", "pyarrow", "matplotlib", "scipy", "geopandas", "pyogrio", "rdata"]   # telemetry, terrestrial_env (roads), sim
 movebench = ["movebench>=1.0", "torch"]   # naturenet.sim.movebench_eval (secondary benchmark)
 test = ["pytest"]
 

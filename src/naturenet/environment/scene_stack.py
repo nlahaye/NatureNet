@@ -36,8 +36,12 @@ class SceneStack:
         with open(env_meta_json) as f:
             self.meta = json.load(f)
         idx = pd.read_csv(scene_index_csv)
+        n_all = len(idx)
         if complete_only and "complete" in idx:
             idx = idx[idx["complete"].astype(bool)]
+        if n_all and not len(idx):
+            raise ValueError(f"none of the {n_all} scenes in {scene_index_csv} is complete: a dynamic channel is empty in "
+                             "every scene. See <tag>_channel_coverage.csv next to it, and rebuild the scenes first")
         idx["date"] = pd.to_datetime(idx["date"])
         self.index = idx.sort_values("date").reset_index(drop=True)
         self.dates = self.index["date"].to_numpy("datetime64[ns]")
