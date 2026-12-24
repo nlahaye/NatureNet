@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- `env_data_format`: with `env_meta_json`, SIT-FUSE label rasters that end before the grid's last row / column are padded
+  with invalid cells (they were stretched over the full extent when states were looked up). The "No scene files found"
+  error names the pattern and points to the `.no_heir` rasters when only those exist.
 - `telemetry.ingest` / `telemetry.schema`: the marine telemetry changes (location errors, dive records, marine readers,
   `species` filter, `config_sha`) are back; whole-file copies of the terrestrial versions had replaced them.
 - `terrestrial_env`: empty or unreadable cached rasters are rebuilt, a channel that comes out empty everywhere is an error,
