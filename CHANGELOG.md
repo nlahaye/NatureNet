@@ -5,7 +5,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `naturenet.environment.fix_coverage`: share of animal fixes per month whose pixel can get a SIT-FUSE state, with the
+  channels that block it. Read-only; run after `assemble` and before training.
+
 ### Fixed
+- `terrestrial_env`: with `gap_fill`, `ndvi_anomaly` uses the climatology of the date each value was observed. It used
+  the scene date's, which is undefined where winter is never clear, so the channel stayed empty after NDVI was filled.
+  `<tag>_channel_coverage.csv` adds the mean age of gap-filled values.
 - `env_data_format`: with `env_meta_json`, SIT-FUSE label rasters that end before the grid's last row / column are padded
   with invalid cells (they were stretched over the full extent when states were looked up). The "No scene files found"
   error names the pattern and points to the `.no_heir` rasters when only those exist.
