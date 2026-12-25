@@ -16,6 +16,9 @@ Config::
       timestep_h: 2                            # regularise to this interval (null = keep cleaned fixes)
       path: /data/.../canada_wolves_movement_2h.csv
     plots: true
+    groups:                                    # optional animal / pack ids added here (manifest stays untouched)
+      map_csv: /data/.../nes_animals.csv       # uid, group_id (+ any columns used by exclude)
+      exclude: {manipulated: [Y]}              # drop uids whose map column has one of these values
 
 Outputs in out_dir (each skipped when present unless --force):
   individuals.csv        per-individual counts, span, median / IQR interval, fraction of speed outliers
@@ -37,7 +40,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from .ingest import read_tracks
+from .ingest import attach_groups, read_tracks
 from .provenance import code_versions, now_utc
 from .schema import read_manifest, read_manifest_or_warn, require
 
@@ -254,6 +257,34 @@ def export_movement_csv(df, path, timestep_h=None, tol=0.2):
     return out
 
 
+def apply_group_map(df, groups):
+    """Attach group_id from ``groups.map_csv`` and drop the uids listed by ``groups.exclude``."""
+    if not groups:
+        return df
+    if groups.get("map_csv") and os.path.exists(groups["map_csv"]):
+        if "group_id" in df and df["group_id"].isna().all():
+            df = df.drop(columns="group_id")
+        elif "group_id" in df:
+            df = df.drop(columns="group_id")
+            print("NOTE: group_id replaced by the group map")
+    df = attach_groups(df, groups)
+    n_miss = df.loc[df["group_id"].isna(), "uid"].nunique()
+    if n_miss:
+        print(f"WARNING: {n_miss} uids have no group; each is treated as its own group")
+        df["group_id"] = df["group_id"].where(df["group_id"].notna(), df["uid"])
+    if groups.get("exclude") and groups.get("map_csv") and os.path.exists(groups["map_csv"]):
+        m = pd.read_csv(groups["map_csv"], dtype=str)
+        for col, vals in groups["exclude"].items():
+            if col not in m:
+                print(f"WARNING: groups.exclude: {col} not in {groups['map_csv']}")
+                continue
+            bad = set(m.loc[m[col].isin([str(v) for v in vals]), "uid"])
+            hit = bad & set(df["uid"])
+            print(f"excluded {len(hit)} uids with {col} in {vals}")
+            df = df[~df["uid"].isin(bad)]
+    return df
+
+
 def run(cfg, force=False):
     man = read_manifest_or_warn(cfg.get("manifest"), "telemetry audit")
     if man is None:
@@ -269,7 +300,7 @@ def run(cfg, force=False):
         return json.load(open(summ_path))
     qc = cfg.get("qc", {})
     tol = float(cfg.get("timestep_tolerance", 0.2))
-    df = read_tracks(man["tracks"])
+    df = apply_group_map(read_tracks(man["tracks"]), cfg.get("groups"))
     st = step_table(df)
     out = flag_speed_outliers(st, qc.get("max_speed_kmh"))
     ind = individual_table(st, out)

@@ -54,6 +54,30 @@ def drop_incomplete_strata(df, features):
     return df
 
 
+def drop_unavailable_alternatives(df, features, min_alternatives=2):
+    """Drop only the alternatives with a missing feature (land, outside the grid); a stratum goes when its chosen
+    row is missing or fewer than ``min_alternatives`` rows remain. Returns (df, counts).
+
+    Dropping whole strata instead would remove most coastal steps, because one of the drawn end points is often on
+    land. The conditional logit stays valid: land was never available, so it does not belong in the choice set.
+    """
+    ok = np.isfinite(df[list(features)].to_numpy(float)).all(1)
+    n0, s0 = len(df), df["stratum_id"].nunique()
+    chosen_ok = set(df.loc[ok & (df["chosen"] == 1), "stratum_id"])
+    d = df[ok & df["stratum_id"].isin(chosen_ok)]
+    size = d.groupby("stratum_id")["alt_id"].transform("size")
+    d = d[size >= int(min_alternatives)]
+    s1 = d["stratum_id"].nunique()
+    rep = dict(n_strata_in=int(s0), n_strata_kept=int(s1), n_strata_chosen_missing=int(s0 - len(chosen_ok)),
+               n_strata_too_few_alternatives=int(len(chosen_ok) - s1), n_rows_in=int(n0), n_rows_kept=int(len(d)),
+               frac_alternatives_unavailable=float(np.mean(~ok[(df["chosen"] == 0).to_numpy()])),
+               missing_by_feature={f: int(v) for f, v in (~np.isfinite(df[list(features)].astype(float))).sum().items()
+                                   if v})
+    print(f"kept {s1}/{s0} strata; {rep['frac_alternatives_unavailable']:.1%} of alternatives unavailable "
+          f"(land / outside the scenes); {rep['n_strata_chosen_missing']} strata dropped because the chosen step is")
+    return d, rep
+
+
 def standardize(df, features, stats=None):
     """z-score features; ``stats`` from the training fold must be reused for the test fold."""
     if stats is None:

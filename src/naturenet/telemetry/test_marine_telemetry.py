@@ -227,3 +227,29 @@ def test_smru_drift_columns_rename(tmp_path):
     assert d["drift_rate"].tolist() == [-0.1, -0.2, 0.05, 0.1]
     daily = pd.read_parquet(m["daily"])
     assert len(daily) == 2 and abs(daily["dr_median"].iloc[0] + 0.15) < 1e-9
+
+
+def test_nes_animal_table_and_audit_groups(tmp_path):
+    netCDF4 = pytest.importorskip("netCDF4")
+    from naturenet.telemetry import audit
+    from naturenet.telemetry.marine_sources import main as ms_main
+    spec = {"2005001": dict(Animal_ID="A1", Animal_OtherDeployments="2005001, 2006010", Deployment_Trip="PB"),
+            "2006010": dict(Animal_ID="A1", Animal_OtherDeployments="2005001, 2006010", Deployment_Trip="PM"),
+            "2007003": dict(Animal_ID=77.0, Deployment_Trip="PB"),
+            "2008004": {"Animal_ID": 77.0, "Deployment_Trip": "PB", "Deployment_Manipulation?": "Y"},
+            "2009005": {}}
+    for u, at in spec.items():
+        with netCDF4.Dataset(str(tmp_path / f"{u}_TrackTDR_Processed.nc"), "w") as ds:
+            for k, v in at.items():
+                ds.setncattr(k, v)
+    out = str(tmp_path / "animals.csv")
+    ms_main(["animals", str(tmp_path / "*_Processed.nc"), "--out", out])
+    d = pd.read_csv(out, dtype=str).set_index("uid")
+    assert d["group_id"].to_dict() == {"2005001": "nes2005001", "2006010": "nes2005001", "2007003": "nes2007003",
+                                       "2008004": "nes2007003", "2009005": "nes2009005"}
+    assert d.loc["2006010", "trip"] == "PM" and d.loc["2008004", "manipulated"] == "Y"
+    tr = pd.DataFrame(dict(uid=list(spec) + ["2010001"], group_id=pd.NA, latitude=1.0))
+    g = audit.apply_group_map(tr, dict(map_csv=out, exclude=dict(manipulated=["Y"])))
+    assert "2008004" not in set(g["uid"]) and g.set_index("uid").loc["2010001", "group_id"] == "2010001"
+    with pytest.raises(SystemExit):
+        ms_main(["animals", str(tmp_path / "none*.nc"), "--out", out])
