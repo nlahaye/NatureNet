@@ -19,6 +19,7 @@ Inspect an unfamiliar file before writing a config::
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import re
 
@@ -174,12 +175,89 @@ def inspect(path, max_vars=60):
         _walk(ds)
 
 
+def _norm_attr(k):
+    return "".join(ch for ch in str(k).lower() if ch.isalnum())
+
+
+def _attr_text(v):
+    if v is None:
+        return ""
+    a = np.atleast_1d(v)
+    t = " ".join(str(int(x)) if isinstance(x, (float, np.floating)) and float(x).is_integer() else str(x) for x in a)
+    return "" if t.strip().lower() in ("", "nan", "na", "n/a", "none") else t.strip()
+
+
+def animal_table(paths):
+    """Deployment -> animal map from the NES global attributes: uid (TOPPID), group_id (animal), trip (PB / PM), ...
+
+    One seal can carry several deployments, so folds must be grouped by animal, not by TOPPID. Deployments are joined
+    by Animal_ID and by Animal_OtherDeployments (either is enough); a file with neither keeps its TOPPID (warned).
+    """
+    want = dict(animal_id="animalid", other="animalotherdeployments", trip="deploymenttrip", sex="animalsex",
+                age_class="animalageclass", year="deploymentyear", manipulated="deploymentmanipulation")
+    rows = []
+    for p in paths:
+        try:
+            with _open_nc(p) as ds:
+                at = {_norm_attr(k): ds.getncattr(k) for k in ds.ncattrs()}
+        except Exception as e:  # noqa: BLE001 - warn and continue with other files
+            print(f"WARNING: could not read {p}: {e}")
+            continue
+        r = {k: _attr_text(at.get(v)) for k, v in want.items()}
+        rows.append(dict(uid=str(at.get("toppid", toppid_from_path(p))), **r))
+    d = pd.DataFrame(rows, columns=["uid"] + list(want)).drop_duplicates("uid").sort_values("uid")
+    d = d.reset_index(drop=True)
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for u, a, o in zip(d["uid"], d["animal_id"], d["other"]):
+        for x in ([f"animal:{a}"] if a else []) + TOPPID_RE.findall(o):
+            parent[find(x)] = find(u)
+    root = [find(u) for u in d["uid"]]
+    first = {}
+    for u, r in zip(d["uid"], root):
+        first.setdefault(r, u)
+    d.insert(1, "group_id", ["nes" + first[r] for r in root])          # animal = its first deployment
+    lone = d[(d["animal_id"] == "") & (d["other"] == "")]
+    if len(lone):
+        print(f"WARNING: {len(lone)}/{len(d)} files have no animal identifier; treated as separate animals: "
+              f"{lone['uid'].tolist()[:5]}")
+    d["trip"] = d["trip"].str.upper()
+    d["manipulated"] = d["manipulated"].str.upper().str[:1]
+    return d
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Inspect marine telemetry files")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("inspect")
     p.add_argument("paths", nargs="+")
+    p = sub.add_parser("animals", help="NES deployment -> animal map (CSV) for grouped folds")
+    p.add_argument("paths", nargs="+", help="files or quoted glob patterns")
+    p.add_argument("--out", required=True)
     a = ap.parse_args(argv)
+    if a.cmd == "animals":
+        files = sorted({f for q in a.paths for f in glob.glob(q)})
+        if not files:
+            print(f"WARNING: no files match {a.paths}")
+            raise SystemExit(3)
+        d = animal_table(files)
+        if d.empty:
+            print("WARNING: no file could be read")
+            raise SystemExit(3)
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        d.to_csv(a.out, index=False)
+        n = d.groupby("group_id").size()
+        print(f"{len(d)} deployments of {len(n)} animals ({int((n > 1).sum())} tagged more than once); "
+              f"trips {d['trip'].value_counts().to_dict()}; manipulated {d['manipulated'].value_counts().to_dict()} "
+              f"-> {a.out}")
+        return
     for path in a.paths:
         if not os.path.exists(path):
             print(f"WARNING: {path} not found")

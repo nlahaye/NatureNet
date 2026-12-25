@@ -15,9 +15,18 @@ Config::
       env_meta_json: /data/.../canada_env_meta.json
       mode: past_only               # historical_replay | past_only | issuance
       max_age_days: 16
-      channels: [ndvi, snow, elevation, slope, ruggedness, lc_forest]
+      channels: [ndvi, snow, elevation, slope, ruggedness, lc_forest]   # absent ones are dropped with a warning
+      sample_time: end              # end | start of the step
+      null_year: {suffix: __nullyr, max_age_days: 3, min_cover: 0.9, channels: null}   # optional control: the same
+                                    # end points and days of year in another year (one shift per track), so a model
+                                    # can be tested against "same place and season, wrong ocean"
+    central_place: true             # d_home_km, trip_day, trip_year (candidates.add_central_place)
+    replica: null                   # k: use the k-th location-error copy (uids <uid>__augk) of an augmented CSV
+    regularize_h: null              # resample movement_csv first (needed for augmented CSVs at a finer step)
     context:                        # stratum-level indicator columns
       winter: {months: [11, 12, 1, 2, 3, 4]}
+      pm: {uid_csv: /data/.../nes_animals.csv, column: trip, values: [PM]}     # 1 for the listed uids
+      pm_day: {product: [pm, trip_day]}                                        # product of existing columns
       # lion_recent: {encounters_csv: /data/.../encounters_lions_zebras.csv, side: b, max_km: 1, window_h: 24}
       #   (telemetry.overlap output; 1 when this animal had a close approach within window_h before the step;
       #    sets capability observed_encounters for workflow encounter_conditioned_choice)
@@ -39,7 +48,7 @@ import yaml
 from naturenet.telemetry.provenance import code_versions, now_utc
 from naturenet.telemetry.schema import read_manifest, read_manifest_or_warn, require, write_manifest
 
-from .candidates import annotate, build_candidates, fit_tentative
+from .candidates import add_central_place, annotate, build_candidates, fit_tentative
 
 
 def run(cfg, force=False):
@@ -60,23 +69,41 @@ def run(cfg, force=False):
         return None
     tr = pd.read_csv(cfg["movement_csv"], parse_dates=["timestamp"])
     tr["uid"] = tr["uid"].astype(str)
+    tr = _select_tracks(tr, cfg)
+    if tr is None:
+        return None
     tent = fit_tentative(tr)
     with open(os.path.join(od, "tentative.json"), "w") as f:
         json.dump(tent, f, indent=1)
     tab = build_candidates(tr, tent, int(cfg.get("n_alt", 10)), int(cfg.get("seed", 0)),
                            max_dt_h=cfg.get("max_dt_h"))
+    if tab.empty:
+        print("WARNING: no usable steps (need three consecutive fixes within max_dt_h); nothing written")
+        return None
     env = cfg.get("environment")
     feats = ["sl", "log_sl", "cos_ta"]
-    future_frac = None
+    future_frac, null_info, dropped = None, None, []
+    if cfg.get("central_place"):
+        tab = add_central_place(tab, tr)
+        feats.append("d_home_km")
     if env:
         from naturenet.environment.scene_stack import SceneStack
         if os.path.exists(env["scene_index_csv"]) and os.path.exists(env["env_meta_json"]):
             st = SceneStack(env["scene_index_csv"], env["env_meta_json"], mode=env.get("mode", "past_only"),
                             max_age_days=env.get("max_age_days"),
                             composite_window_days=env.get("composite_window_days"))
-            tab = annotate(tab, st, env.get("channels"))
+            chans = list(env.get("channels") or st.channels)
+            dropped = [c for c in chans if c not in st.channels]
+            if dropped:
+                print(f"WARNING: channels not in the scenes, dropped: {dropped}")
+            chans = [c for c in chans if c in st.channels]
+            tcol = {"start": "time_start", "end": "time"}[env.get("sample_time", "end")]
+            tab = annotate(tab, st, chans, time_col=tcol)
             future_frac = float(tab["_future_info"].mean())
-            feats += list(env.get("channels") or st.channels)
+            feats += chans
+            if env.get("null_year"):
+                tab, names, null_info = annotate_null_year(tab, env, chans, st, tcol, int(cfg.get("seed", 0)))
+                feats += names
         else:
             print("WARNING: environment scenes missing; writing movement-only choice table")
     enc_ctx = False
@@ -84,6 +111,10 @@ def run(cfg, force=False):
         if "encounters_csv" in spec:
             tab[name] = encounter_indicator(tab, spec)
             enc_ctx = True
+        elif "uid_csv" in spec:
+            tab[name] = uid_indicator(tab, spec)
+        elif "product" in spec:
+            tab[name] = tab[list(spec["product"])].astype(float).prod(axis=1)
         else:
             m = pd.to_datetime(tab["time"]).dt.month
             tab[name] = m.isin(spec.get("months", [])).astype(float)
@@ -95,8 +126,96 @@ def run(cfg, force=False):
                                    features=feats, context=list((cfg.get("context") or {}).keys()),
                                    tentative=tent, n_strata=int(tab["stratum_id"].nunique()),
                                    env_mode=(env or {}).get("mode"), future_info_frac=future_frac,
+                                   dropped_columns=dropped, null_year=null_info, replica=cfg.get("replica"),
                                    capabilities=caps, created=now_utc(), code_versions=code_versions())) and \
         read_manifest(mp)
+
+
+def _select_tracks(tr, cfg):
+    """Originals only (or location-error copy ``replica``, renamed to the original uid), optionally resampled."""
+    rep = cfg.get("replica")
+    is_aug = tr["uid"].str.contains(r"__aug\d+$")
+    if rep is not None:
+        tr = tr[tr["uid"].str.endswith(f"__aug{int(rep)}")].copy()
+        tr["uid"] = tr["uid"].str.replace(r"__aug\d+$", "", regex=True)
+    elif is_aug.any():
+        print(f"NOTE: {int(is_aug.sum())} fixes of location-error copies left out (set replica: k to use a copy)")
+        tr = tr[~is_aug].copy()
+    keep = cfg.get("uids_csv")          # restrict to the uids (and take the groups) of another table
+    if keep:
+        if not os.path.exists(keep):
+            print(f"WARNING: uids_csv not found, skipping: {keep}")
+            return None
+        k = pd.read_csv(keep, dtype={"uid": str}, usecols=lambda c: c in ("uid", "group_id")).drop_duplicates("uid")
+        tr = tr[tr["uid"].isin(set(k["uid"]))]
+        if "group_id" in k:
+            tr = tr.drop(columns="group_id", errors="ignore").merge(k, on="uid", how="left")
+    if tr.empty:
+        print(f"WARNING: no fixes left (replica {rep}); nothing written")
+        return None
+    if cfg.get("regularize_h"):
+        from naturenet.telemetry.audit import regularize
+        tr = regularize(tr, float(cfg["regularize_h"]), float(cfg.get("timestep_tolerance", 0.2)))
+    return tr
+
+
+def annotate_null_year(tab, env, chans, st, tcol, seed):
+    """Sample the dynamic channels at the same end points and day of year, but in another year.
+
+    Every track gets one whole-year shift, drawn at random from the shifts whose scenes cover at least ``min_cover``
+    of its steps (the best shift when none does). Returns (table, new column names, summary)."""
+    from naturenet.environment.scene_stack import SceneStack
+    sp = env["null_year"] if isinstance(env["null_year"], dict) else {}
+    suf, cover = sp.get("suffix", "__nullyr"), float(sp.get("min_cover", 0.9))
+    dyn = [c for c in (sp.get("channels") or chans) if c in chans and c not in st.static]
+    if not dyn:
+        return tab, [], dict(channels=[])
+    ns = SceneStack(env["scene_index_csv"], env["env_meta_json"], mode="historical_replay",
+                    max_age_days=sp.get("max_age_days", 3))
+    t = pd.to_datetime(tab[tcol])
+    years = np.unique(pd.DatetimeIndex(ns.dates).year)
+    rng = np.random.default_rng(seed + 1)
+    shifted = t.copy()
+    used = {}
+    for uid, pos in tab.groupby("uid", sort=True).indices.items():
+        u = pd.DatetimeIndex(t.iloc[pos].unique())
+        y0 = int(u[0].year)
+        opts = []
+        for y in years:
+            if y == y0:
+                continue
+            j, _ = ns.scene_for(u + pd.DateOffset(years=int(y - y0)))
+            opts.append((float(np.mean(j >= 0)), int(y - y0)))
+        if not opts:
+            continue
+        good = [o for o in opts if o[0] >= cover] or [max(opts)]
+        c, s = good[int(rng.integers(len(good)))]
+        used[str(uid)] = [s, round(c, 3)]
+        shifted.iloc[pos] = (t.iloc[pos] + pd.DateOffset(years=s)).to_numpy()
+    done = tab["uid"].astype(str).isin(used).to_numpy()
+    v = ns.sample(tab["latitude"].to_numpy(), tab["longitude"].to_numpy(), shifted.to_numpy(), dyn)
+    names = []
+    for c in dyn:
+        tab[c + suf] = np.where(done, v[c], np.nan)
+        names.append(c + suf)
+    low = [u for u, (_, c) in used.items() if c < cover]
+    if low or len(used) < tab["uid"].nunique():
+        print(f"WARNING: null year: {len(low)} tracks below min_cover, {tab['uid'].nunique() - len(used)} without "
+              "another year")
+    return tab, names, dict(channels=dyn, suffix=suf, year_shift={u: s for u, (s, _) in used.items()})
+
+
+def uid_indicator(tab, spec):
+    """1 where the uid's row in ``uid_csv`` has ``column`` in ``values``; NaN (warned) for uids not in the file."""
+    if not os.path.exists(spec["uid_csv"]):
+        print(f"WARNING: {spec['uid_csv']} missing; context left empty")
+        return np.full(len(tab), np.nan)
+    m = pd.read_csv(spec["uid_csv"], dtype=str, keep_default_na=False).drop_duplicates("uid").set_index("uid")
+    v = tab["uid"].astype(str).map(m[spec["column"]])
+    out = v.isin([str(x) for x in spec["values"]]).astype(float).where(v.notna() & (v != ""))
+    if out.isna().any():
+        print(f"WARNING: {tab.loc[out.isna(), 'uid'].nunique()} uids have no {spec['column']} in {spec['uid_csv']}")
+    return out.to_numpy()
 
 
 def encounter_indicator(tab, spec):

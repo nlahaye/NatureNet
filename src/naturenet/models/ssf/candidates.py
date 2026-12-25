@@ -95,12 +95,33 @@ def build_candidates(tracks, tent, n_alt=10, seed=0, min_step_km=1e-3, max_dt_h=
             la2[0], lo2[0] = lat[k + 1], lon[k + 1]
             lq = log_q(sl_all, ta_all, tent)
             for j in range(n_alt + 1):
-                rows.append((sid, j, int(j == 0), uid, grp, t[k + 1], lat[k], lon[k], la2[j], lo2[j], sl_all[j],
+                rows.append((sid, j, int(j == 0), uid, grp, t[k + 1], t[k], lat[k], lon[k], la2[j], lo2[j], sl_all[j],
                              np.log(sl_all[j]), np.cos(ta_all[j]), lq[j]))
             sid += 1
-    cols = ["stratum_id", "alt_id", "chosen", "uid", "group_id", "time", "lat_start", "lon_start", "latitude",
+    cols = ["stratum_id", "alt_id", "chosen", "uid", "group_id", "time", "time_start", "lat_start", "lon_start", "latitude",
             "longitude", "sl", "log_sl", "cos_ta", "log_q"]
     return pd.DataFrame(rows, columns=cols)
+
+
+def add_central_place(table, tracks):
+    """Distance of every end point to where the track started, and time since then (only past information).
+
+    ``d_home_km`` (end point to the first fix), ``trip_day`` (days from the first fix to the step start) and
+    ``trip_year`` (year of the first fix). Without them, a seal that heads out and comes home looks as if it selects
+    whatever the ocean does along that route.
+    """
+    f = tracks.sort_values("timestamp").groupby("uid")[["timestamp", "latitude", "longitude"]].first()
+    f = f.loc[table["uid"].astype(str)]
+    la1, lo1 = np.deg2rad(f["latitude"].to_numpy()), np.deg2rad(f["longitude"].to_numpy())
+    la2, lo2 = np.deg2rad(table["latitude"].to_numpy()), np.deg2rad(table["longitude"].to_numpy())
+    a = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
+    t0 = pd.to_datetime(f["timestamp"]).reset_index(drop=True)
+    out = table.copy()
+    out["d_home_km"] = 2 * R_EARTH_KM * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+    out["trip_day"] = (pd.to_datetime(table["time_start"]).reset_index(drop=True) - t0).dt.total_seconds().to_numpy() \
+        / 86400
+    out["trip_year"] = t0.dt.year.to_numpy()
+    return out
 
 
 def annotate(table, provider, channels=None, time_col="time"):
