@@ -122,6 +122,10 @@ def griddap_url(conf, t0, t1, bbox):
     return f"{conf['erddap'].rstrip('/')}/griddap/{conf['dataset_id']}.nc?" + quote(q, safe=",:()")
 
 
+class AxisRangeError(ValueError):
+    """The request lies outside the longitude / latitude / time axis of the dataset."""
+
+
 def _fetch(url, path, timeout, retries):
     """Stream url to path (via .part); retries with backoff. Returns the path."""
     import requests
@@ -131,6 +135,8 @@ def _fetch(url, path, timeout, retries):
             with requests.get(url, stream=True, timeout=timeout) as r:
                 if r.status_code == 404:            # ERDDAP: "Your query produced no matching results."
                     msg = r.text[:2000].lower()
+                    if "axis minimum" in msg or "axis maximum" in msg:   # bad request, not an empty year
+                        raise AxisRangeError(f"request outside the dataset axes: {r.text[:500].strip()}")
                     if "no matching" in msg or "no data" in msg:
                         return None
                 r.raise_for_status()
@@ -139,6 +145,8 @@ def _fetch(url, path, timeout, retries):
                         f.write(chunk)
             os.replace(path + ".part", path)
             return path
+        except AxisRangeError:          # retrying cannot help
+            raise
         except Exception as e:          # noqa: BLE001 - network errors of any kind are retried
             err = e
             print(f"  attempt {k + 1}/{retries} failed: {e}")
@@ -176,7 +184,9 @@ def download(conf, fetch=None, axis="query"):
     fetch = fetch or _fetch
     grid = scene_grid(conf)
     m = float(conf["margin_deg"])
-    bbox = (grid.lon_min - m, grid.lon_max + m, grid.lat_min - m, grid.lat_max + m)
+    # ERDDAP rejects a request that starts outside the global axis (e.g. lon -180.1 for a grid starting at -180)
+    bbox = (max(grid.lon_min - m, -180.0), min(grid.lon_max + m, 180.0),
+            max(grid.lat_min - m, -90.0), min(grid.lat_max + m, 90.0))
     dates = [d for _, d in scene_dates(conf)]
     start = min(dates) - pd.Timedelta(days=int(conf["lookback_days"]))
     end = max(dates) + pd.Timedelta(days=1)
@@ -428,6 +438,10 @@ def main(argv=None):
     if a.stage in ("download", "all"):
         download(conf)
     if a.stage in ("regrid", "all"):
+        if not _raw_files(conf):
+            print(f"WARNING: seascapes {conf.get('tag', '')}: no Seascapes files in {conf['raw_dir']} (nothing "
+                  f"downloaded); nothing to regrid (exit 3, rerun to retry the download)")
+            return 3
         regrid(conf)
     if a.stage in ("report", "all"):
         report(conf)
