@@ -615,8 +615,10 @@ def merge_compressed_maps(yml_conf):
     if missing:
         print(f"WARNING: no env maps for {len(missing)} keys: {missing[:10]}")
 
-    with open(out_fle, "wb") as f:
+    # Renamed when complete: an interrupted write must not look like a finished step
+    with open(out_fle + ".tmp", "wb") as f:
         pickle.dump(final_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(out_fle + ".tmp", out_fle)
 
 
 def run(yml_conf):

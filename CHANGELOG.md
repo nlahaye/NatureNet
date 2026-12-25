@@ -10,6 +10,7 @@ All notable changes to this project are documented here. The format follows
   channels that block it. Read-only; run after `assemble` and before training.
 
 ### Fixed
+- `env_data_format`: the merged state maps appear only when complete.
 - `terrestrial_env`: with `gap_fill`, `ndvi_anomaly` uses the climatology of the date each value was observed. It used
   the scene date's, which is undefined where winter is never clear, so the channel stayed empty after NDVI was filled.
   `<tag>_channel_coverage.csv` adds the mean age of gap-filled values.
