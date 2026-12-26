@@ -10,6 +10,8 @@ All notable changes to this project are documented here. The format follows
   channels that block it. Read-only; run after `assemble` and before training.
 
 ### Fixed
+- `telemetry.audit`: `export.method: chain` follows each fix by the next one at the timestep (+- tolerance). Fixed slots
+  (still the default) alias with collars on a nearby schedule, e.g. 7 h or 9 h collars in an 8 h export.
 - `env_data_format`: the merged state maps appear only when complete.
 - `terrestrial_env`: with `gap_fill`, `ndvi_anomaly` uses the climatology of the date each value was observed. It used
   the scene date's, which is undefined where winter is never clear, so the channel stayed empty after NDVI was filled.
