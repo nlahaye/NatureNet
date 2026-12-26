@@ -3,7 +3,8 @@ Integrated step-selection (iSSF) alternatives from regular tracks.
 
 For every observed step (t -> t+1, with a previous step for the heading) draw ``n_alt`` alternatives from a
 tentative gamma step-length x von Mises turning-angle distribution fitted to the training steps, and record the
-movement covariates (``sl``, ``log_sl``, ``cos_ta``) plus the log proposal density ``log_q`` of each alternative
+movement covariates (``sl``, ``log_sl``, ``cos_ta``, and per stratum ``log_sl_prev``, the previous step length: slow
+= searching, fast = travelling, known before the step) plus the log proposal density ``log_q`` of each alternative
 (gamma x von Mises, per unit length / angle). Two standard ways to use them:
 
 * covariates: include ``sl``, ``log_sl``, ``cos_ta`` in the clogit (Avgar et al. 2016 iSSF; the movement kernel is
@@ -96,10 +97,10 @@ def build_candidates(tracks, tent, n_alt=10, seed=0, min_step_km=1e-3, max_dt_h=
             lq = log_q(sl_all, ta_all, tent)
             for j in range(n_alt + 1):
                 rows.append((sid, j, int(j == 0), uid, grp, t[k + 1], t[k], lat[k], lon[k], la2[j], lo2[j], sl_all[j],
-                             np.log(sl_all[j]), np.cos(ta_all[j]), lq[j]))
+                             np.log(sl_all[j]), np.cos(ta_all[j]), lq[j], np.log(max(d[k - 1], min_step_km))))
             sid += 1
     cols = ["stratum_id", "alt_id", "chosen", "uid", "group_id", "time", "time_start", "lat_start", "lon_start", "latitude",
-            "longitude", "sl", "log_sl", "cos_ta", "log_q"]
+            "longitude", "sl", "log_sl", "cos_ta", "log_q", "log_sl_prev"]
     return pd.DataFrame(rows, columns=cols)
 
 

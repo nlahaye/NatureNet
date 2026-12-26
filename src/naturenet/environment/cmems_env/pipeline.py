@@ -237,6 +237,10 @@ def cmd_pull(cfg, opener=open_lazy, srcs=None):
         caches[s.name] = (arr, done, pull)
         dflags = np.asarray(done[...])
         pick = np.array(s.dataset_for_days(pull), dtype=object)
+        late = (dflags == 2) & np.array([p is not None for p in pick])   # uncovered then; a dataset added since covers it
+        if late.any():
+            log.info("[%s] %d days without a dataset before are now covered; pulling them", s.name, int(late.sum()))
+            done[...] = dflags = np.where(late, 0, dflags).astype("u1")
         for i0, i1 in _runs(pull, s.block_days):
             j = i0
             while j < i1:  # split further where the chosen dataset changes
