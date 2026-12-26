@@ -217,6 +217,24 @@ def test_end_to_end():
     done[1:3] = 2
     pipeline.cmd_pull(cfg, opener=fake)
     assert pipeline.cmd_pull.summary["ok"] == 1 and (np.asarray(done[...]) == 1).all()
+    # days in no dataset stay pending while a listed dataset does not open ("gone"), and only then
+    def early(*a, **k):
+        if a[0] == "gone":
+            raise ValueError("no such dataset")
+        return fake(*a, **k)
+    done[1:3] = 2
+    late = {**cfg, "sources": [{**cfg["sources"][0], "datasets": ["gone", "phy"]}, cfg["sources"][1]]}
+    real = pipeline.Source.dataset_for_days
+    pipeline.Source.dataset_for_days = lambda s, days: [None if s.name == "glorys" and i in (1, 2) else p
+                                                        for i, p in enumerate(real(s, days))]
+    try:
+        pipeline.cmd_pull(late, opener=early)
+        assert pipeline.pull_pending(cfg) == {"glorys": 2}
+        pipeline.cmd_pull(cfg, opener=fake)
+        assert pipeline.pull_pending(cfg) == {} and (np.asarray(done[...])[1:3] == 2).all()
+    finally:
+        pipeline.Source.dataset_for_days = real
+    pipeline.cmd_pull(cfg, opener=fake)
     meta = pipeline.cmd_assemble(cfg)
     ch = meta["channels"]
     for c in ["thetao_0m", "thetao_50m", "thetao_100m", "uo_0m", "zos", "VMDR_sin", "VMDR_cos", "VHM0",
