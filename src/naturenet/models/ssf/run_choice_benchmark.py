@@ -20,7 +20,13 @@ Config::
       env_context:  {features: [sl, log_sl, cos_ta, ndvi, slope], context: [winter], interact: [ndvi]}
       homing:       {features: [sl, log_sl, cos_ta, d_home_km], context: [pm, trip_day],
                      interactions: {d_home_km: [pm, trip_day]}}       # feature-specific context products
+      full:         {groups: [move, env, season]}        # several named groups; one whose columns are missing is dropped
     categorical: {state: {min_share: 0.002}}   # features replaced by one 0/1 column per value (rarer values = reference)
+    groups:                          # optional building blocks: {features, context, interactions}
+      move:   [sl, log_sl, cos_ta]
+      env:    [ndvi, slope]
+      season: {context: [winter], interactions: {ndvi: [winter]}}
+    join: [{path: /data/.../features.parquet, keys: [t, row, col]}]   # optional extra columns (csv or parquet)
     baseline: null_movement
     comparisons: [[env, null_movement]]   # extra (model, reference) pairs for the bootstrap
     incomplete: stratum              # stratum (drop it) | alternative (drop only the unavailable end points)
@@ -55,6 +61,57 @@ def _model_spec(spec):
     if isinstance(spec, dict):
         return list(spec.get("features", [])), list(spec.get("context", [])), list(spec.get("interact", []))
     return list(spec), [], []
+
+
+def read_table(path, **kw):
+    return pd.read_parquet(path) if str(path).endswith(".parquet") else pd.read_csv(path, **kw)
+
+
+def join_tables(df, joins):
+    """Left-join extra feature tables; a missing file only warns, so the models that need it are skipped."""
+    for j in joins or []:
+        if not os.path.exists(j["path"]):
+            print(f"WARNING: feature table not found, skipping: {j['path']}")
+            continue
+        x = read_table(j["path"])
+        new = [c for c in x.columns if c not in df.columns]
+        df = df.merge(x[list(j["keys"]) + new].drop_duplicates(j["keys"]), on=list(j["keys"]), how="left")
+    return df
+
+
+def resolve_groups(models, groups, columns):
+    """Expand ``groups`` references into plain model specs. Groups with missing columns are dropped (warned); a model
+    that thereby equals an earlier one is dropped too, because it would only repeat its score."""
+    out = {}
+    for name, m in models.items():
+        if not (isinstance(m, dict) and m.get("groups")):
+            out[name] = m
+            continue
+        fs, cx, inter, lost = [], [], {}, []
+        for g in list(m["groups"]) + [{k: v for k, v in m.items() if k != "groups"}]:
+            s = groups[g] if isinstance(g, str) else g
+            s = s if isinstance(s, dict) else {"features": list(s)}
+            it = s.get("interactions") or {}
+            use = {*s.get("features", []), *s.get("context", []), *it, *sum(map(list, it.values()), [])}
+            if isinstance(g, str) and use - set(columns):
+                lost.append(f"{g} ({', '.join(sorted(use - set(columns)))})")
+                continue
+            fs += [f for f in s.get("features", []) if f not in fs]
+            cx += [c for c in s.get("context", []) if c not in cx]
+            for f, cs in it.items():
+                inter.setdefault(f, [])
+                inter[f] += [c for c in cs if c not in inter[f]]
+        spec = dict(features=fs, context=cx, interactions=inter)
+        need = {*inter, *sum(inter.values(), [])} - {*fs, *cx}
+        if need:
+            raise ValueError(f"model {name!r}: interactions use {sorted(need)}, which no group lists as feature or context")
+        if lost:
+            print(f"WARNING: model {name!r}: groups without data dropped: {'; '.join(lost)}")
+            if any(spec == o for o in out.values()):
+                print(f"WARNING: model {name!r} skipped: identical to another model without them")
+                continue
+        out[name] = spec
+    return out
 
 
 def group_folds(groups, n_folds, seed):
@@ -156,7 +213,8 @@ def run(cfg, force=False):
     if man is None:
         return None
     require(man, cfg.get("workflow", "fit_choice_model"))
-    df = pd.read_csv(cfg.get("choices") or man["choices"])
+    df = join_tables(read_table(cfg.get("choices") or man["choices"]), cfg.get("join"))
+    cfg = dict(cfg, models=resolve_groups(cfg["models"], cfg.get("groups") or {}, df.columns))
     models = {}
     for name, spec in cfg["models"].items():   # warn and skip models whose columns the table does not have
         miss = [c for c in sum(_model_spec(spec)[:2], []) if c not in df.columns]
@@ -180,6 +238,9 @@ def run(cfg, force=False):
               + ", ".join(f"{c}={v:.2f}" for c, v in miss_frac.items() if v > 0))
         return None
     validate(df, allf)
+    keep = {"stratum_id", "alt_id", "chosen", "uid", "group_id", cfg.get("group_col", "group_id"), cfg.get("offset_col"),
+            cfg.get("purge_col"), *allf}
+    df = df[[c for c in df.columns if c in keep]]          # wide tables: every fold copies what is left
     df, models = expand_categorical(df, models, cfg.get("categorical") or {})
     gcol = cfg.get("group_col", "group_id")
     if gcol not in df or df[gcol].isna().all():

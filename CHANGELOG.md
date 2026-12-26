@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.ssf.choice_features`: extra reward features on an existing iSSF table (squares, terrain position, climb, darkness,
+  season, familiarity, all scene channels, scene and grid cell of each end point).
+- `models.ssf.run_choice_benchmark`: parquet tables, `join` for extra feature tables, and named feature `groups`.
+- `environment.state_cube`, `environment.state_diagnostics`, `models.ssf.cluster_levels`: what the SIT-FUSE states follow in
+  space and time, and how much of each variable survives by number of clusters, clustered inputs and an extra layer (k-means splits or labels of
+  trained SIT-FUSE child heads).
 - `naturenet.environment.fix_coverage`: share of animal fixes per month whose pixel can get a SIT-FUSE state, with the
   channels that block it. Read-only; run after `assemble` and before training.
 
