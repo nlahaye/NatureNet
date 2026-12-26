@@ -202,3 +202,29 @@ def test_splits_wait_for_preprocessing(tmp_path, capsys):
         (tmp_path / "pp" / f"car_8h_{u}_actions.pkl").write_bytes(b"x")
     splits.run(cfg)
     assert list((tmp_path / "folds").glob("folds_3_seed0.json"))
+
+
+def test_chain_schedule_keeps_collars_on_another_schedule():
+    t0 = pd.Timestamp("2010-01-01T01:00Z")
+    rows = [("c7", t0 + pd.Timedelta(hours=7 * k)) for k in range(60)]                   # 7 h collar, 8 h export
+    rows += [("c24", t0 + pd.Timedelta(hours=24 * k)) for k in range(20)]                # daily: no 8 h steps
+    rows += [("c05", t0 + pd.Timedelta(minutes=30 * k)) for k in range(16 * 10 + 1)]     # sub-sampled to 8 h
+    rows += [("gap", t0 + pd.Timedelta(hours=8 * k + (3 if k >= 10 else 0))) for k in range(20)]   # 11 h hole
+    df = pd.DataFrame(rows, columns=["uid", "timestamp"]).assign(latitude=55.0, longitude=-121.0)
+    out = audit.chain_schedule(df, 8, 0.2)
+    dt = out.groupby("uid")["timestamp"].diff().dt.total_seconds().div(3600)
+    assert (out["uid"] == "c7").sum() == 60 and "c24" not in set(out["uid"])
+    assert (out["uid"] == "c05").sum() == 11
+    assert dt[out["uid"] == "gap"].max() == 11 and (dt.dropna().between(6.4, 9.6) | (dt.dropna() == 11)).all()
+    c7 = df[df["uid"] == "c7"].assign(timestamp=lambda d: d["timestamp"].dt.tz_localize(None))
+    slots = audit.regularize(c7, 8, 0.2)["timestamp"].diff().dt.total_seconds().div(3600)
+    assert slots.max() > 9.6                                                             # what fixed slots did
+
+
+def test_chain_runs_are_never_closer_than_a_step():
+    rng = np.random.default_rng(0)
+    t = np.sort(rng.uniform(0, 3000, 900))
+    runs = audit._chains(t, 8, 0.2)
+    ends = [(t[a[-1]], t[b[0]]) for a, b in zip(runs, runs[1:])]
+    assert runs and all(b - a > 9.6 for a, b in ends)
+    assert all(((np.diff(t[r]) >= 6.4 - 1e-5) & (np.diff(t[r]) <= 9.6 + 1e-5)).all() for r in runs)

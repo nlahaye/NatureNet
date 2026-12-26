@@ -14,6 +14,7 @@ Config::
     grid_res_deg: [0.0025, 0.005, 0.01, 0.02]  # NatureNet grid sizes to diagnose (9-action lattice)
     export:                                    # NatureNet movement_csv (input of movement_preprocess_pipeline)
       timestep_h: 2                            # regularise to this interval (null = keep cleaned fixes)
+      method: chain                            # slots (default): fixed clock slots | chain: each fix timestep_h (+- tol) after the last
       path: /data/.../canada_wolves_movement_2h.csv
     plots: true
     groups:                                    # optional animal / pack ids added here (manifest stays untouched)
@@ -102,6 +103,45 @@ def bursts(dt_h, target_h, tol):
     if n:
         lens.append(n)
     return lens
+
+
+def _chains(t_h, target_h, tol, min_fixes=2):
+    """Index arrays of runs in which every fix is target_h (+- tol) after the one before it (t_h: sorted hours)."""
+    lo_h, hi_h = target_h * (1 - tol) - 1e-6, target_h * (1 + tol) + 1e-6
+    out, i, n = [], 0, len(t_h)
+    while i < n:
+        run = [i]
+        while True:
+            k = run[-1]
+            a = np.searchsorted(t_h, t_h[k] + lo_h, side="left")
+            b = np.searchsorted(t_h, t_h[k] + hi_h, side="right")
+            if b <= a:
+                break
+            run.append(a + int(np.argmin(np.abs(t_h[a:b] - t_h[k] - target_h))))
+        if len(run) < min_fixes:
+            i += 1
+            continue
+        out.append(np.asarray(run))
+        # Skip fixes closer than one step to the end of this run, or the segmenter would join the two runs
+        i = int(np.searchsorted(t_h, t_h[run[-1]] + hi_h, side="right"))
+    return out
+
+
+def chain_schedule(df, target_h, tol):
+    """Fixes that follow each other at target_h +- tol*target_h, with their real times.
+
+    Slots (``regularize``) alias with collars on another schedule: 7 h or 9 h collars hit an 8 h slot two or three times
+    and then miss for 40 h. Runs are separated by more than (1 + tol) * target_h, so segment with
+    max_gap_days just above (1 + tol) * target_h / 24.
+    """
+    out = []
+    for _, g in df.sort_values("timestamp").groupby("uid", sort=False):
+        g = g.drop_duplicates("timestamp")
+        t_h = ((g["timestamp"] - g["timestamp"].iloc[0]) / pd.Timedelta(hours=1)).to_numpy()
+        runs = _chains(t_h, target_h, tol)
+        if runs:
+            out.append(g.iloc[np.concatenate(runs)])
+    return pd.concat(out, ignore_index=True) if out else df.iloc[:0]
 
 
 def regularize(df, target_h, tol):
@@ -245,10 +285,12 @@ def _plots(df, cov, out_dir, did):
     plt.close(fig)
 
 
-def export_movement_csv(df, path, timestep_h=None, tol=0.2):
+def export_movement_csv(df, path, timestep_h=None, tol=0.2, method="slots"):
     """NatureNet movement_csv: uid, timestamp, latitude, longitude (+ group_id, species, dataset_id)."""
     if timestep_h:
-        df = regularize(df, timestep_h, tol)
+        if method not in ("slots", "chain"):
+            raise ValueError(f"export.method {method!r}: use slots or chain")
+        df = (chain_schedule if method == "chain" else regularize)(df, timestep_h, tol)
     cols = [c for c in ("uid", "timestamp", "latitude", "longitude", "group_id", "species", "dataset_id")
             if c in df.columns]
     out = df[cols].sort_values(["uid", "timestamp"])
@@ -325,7 +367,7 @@ def run(cfg, force=False):
     exported = None
     if exp.get("path"):
         ts_exp = exp.get("timestep_h", rec.get("timestep_h"))
-        exported = export_movement_csv(clean, exp["path"], ts_exp, tol)
+        exported = export_movement_csv(clean, exp["path"], ts_exp, tol, exp.get("method", "slots"))
         print(f"{did}: movement_csv {exp['path']} ({len(exported)} fixes, timestep {ts_exp} h)")
     summary = dict(dataset_id=did, n_fixes_clean=int(len(clean)), n_speed_outliers=int(out.sum()),
                    individuals_dropped_min_fixes=dropped_ind, n_individuals=int(clean["uid"].nunique()),
