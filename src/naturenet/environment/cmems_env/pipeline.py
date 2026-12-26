@@ -237,17 +237,25 @@ def cmd_pull(cfg, opener=open_lazy, srcs=None):
         caches[s.name] = (arr, done, pull)
         dflags = np.asarray(done[...])
         pick = np.array(s.dataset_for_days(pull), dtype=object)
-        late = (dflags == 2) & np.array([p is not None for p in pick])   # uncovered then; a dataset added since covers it
+        none = np.array([p is None for p in pick])
+        late = (dflags == 2) & ~none        # uncovered then; a dataset added since covers it
         if late.any():
             log.info("[%s] %d days without a dataset before are now covered; pulling them", s.name, int(late.sum()))
-            done[...] = dflags = np.where(late, 0, dflags).astype("u1")
+        # a dataset that would not open may cover these days: keep them pending (exit 3) rather than "no dataset"
+        unknown = none & (dflags != 1) & bool(s.failed)
+        if unknown.any():
+            log.error("[%s] %d days (%s .. %s) are in no dataset that opened, and these did not open: %s. The days stay "
+                      "pending; fix the name or access and rerun.", s.name, int(unknown.sum()),
+                      pull[unknown][0].date(), pull[unknown][-1].date(), s.failed)
+        if (late | unknown).any():
+            done[...] = dflags = np.where(late | unknown, 0, dflags).astype("u1")
         for i0, i1 in _runs(pull, s.block_days):
             j = i0
             while j < i1:  # split further where the chosen dataset changes
                 k = j
                 while k < i1 and pick[k] == pick[j]:
                     k += 1
-                if not dflags[j:k].all():
+                if not dflags[j:k].all() and not unknown[j:k].any():
                     tasks.append((s, pick[j], j, k))
                 j = k
         log.info("[%s] %d channels, %d pull days", s.name, V, len(pull))

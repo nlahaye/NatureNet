@@ -135,6 +135,7 @@ class Source:
         self._ds = {}
         self.channels = None  # list of (var, depth_value_or_None, out_name)
         self.coverage = {}
+        self.failed = {}      # dataset -> why it could not be opened
 
     # ---------------------------------------------------------------- resolve
     def _depth_range(self):
@@ -156,11 +157,13 @@ class Source:
     def resolve(self):
         """Open candidates lazily (metadata only), list channels, record coverage."""
         ds0 = None
+        self.failed = {}
         for dsid in self.datasets:
             try:
                 ds = self.dataset(dsid)
             except Exception as e:
                 log.warning("[%s] cannot open %s: %s", self.name, dsid, e)
+                self.failed[dsid] = str(e)
                 continue
             t = pd.DatetimeIndex(ds["time"].values).floor("D")
             self.coverage[dsid] = (t.min(), t.max())
