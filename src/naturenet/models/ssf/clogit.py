@@ -76,15 +76,41 @@ def fit(df, features, l2=1e-3, offset_col=None, maxiter=500):
     if X.shape[1] == 0:
         nll, _ = _nll_grad(beta0, X, off, y, starts, seg, l2)
         return ClogitFit([], beta0, beta0, -float(nll), len(starts), True, l2)
-    r = minimize(_nll_grad, beta0, args=(X, off, y, starts, seg, l2), jac=True, method="L-BFGS-B",
-                 options=dict(maxiter=maxiter))
-    H = _hessian(r.x, X, off, starts, seg, l2)
+    b, H, conv = _newton(beta0, X, off, y, starts, seg, l2)
+    if not conv:
+        r = minimize(_nll_grad, b, args=(X, off, y, starts, seg, l2), jac=True, method="L-BFGS-B",
+                     options=dict(maxiter=maxiter))
+        b, H, conv = _newton(r.x, X, off, y, starts, seg, l2)
     try:
         se = np.sqrt(np.clip(np.diag(np.linalg.inv(H)), 0, None))
     except np.linalg.LinAlgError:
-        se = np.full(len(r.x), np.nan)
-    nll_unpen = r.fun - 0.5 * l2 * r.x @ r.x
-    return ClogitFit(list(features), r.x, se, -float(nll_unpen), len(starts), bool(r.success), l2)
+        se = np.full(len(b), np.nan)
+    nll_unpen = _nll_grad(b, X, off, y, starts, seg, l2)[0] - 0.5 * l2 * b @ b
+    return ClogitFit(list(features), b, se, -float(nll_unpen), len(starts), conv, l2)
+
+
+def _newton(b, X, off, y, starts, seg, l2, maxiter=30, tol=1e-3):
+    """Newton's method with step halving (the penalised problem is convex): few, cheap iterations, also with nearly
+    collinear features, where L-BFGS alone is slow. Converged when the predicted remaining gain (half the squared
+    Newton decrement) is below ``tol`` log-likelihood units."""
+    f, g = _nll_grad(b, X, off, y, starts, seg, l2)
+    H = _hessian(b, X, off, starts, seg, l2)
+    for _ in range(maxiter):
+        step = np.linalg.lstsq(H, g, rcond=None)[0]
+        dec = float(g @ step)
+        if dec / 2 < tol:
+            return b, H, True
+        a = 1.0
+        while a > 1e-6:
+            f1, g1 = _nll_grad(b - a * step, X, off, y, starts, seg, l2)
+            if np.isfinite(f1) and f1 <= f - 1e-4 * a * dec:
+                break
+            a /= 2
+        else:
+            return b, H, False
+        b, f, g = b - a * step, f1, g1
+        H = _hessian(b, X, off, starts, seg, l2)
+    return b, H, False
 
 
 def predict_logp(df, fit_: ClogitFit, offset_col=None):

@@ -212,6 +212,11 @@ def test_end_to_end():
     assert pipeline.cmd_pull.summary["ok"] > 0 and pipeline.pull_pending(cfg) == {}
     # resume: nothing left to fetch
     caches = pipeline.cmd_pull(cfg, opener=lambda *a, **k: (_ for _ in ()).throw(AssertionError("refetch")) if a[0] != "phy" and a[0] != "wav" else fake(*a, **k))
+    # days flagged "no dataset" (2) are fetched once a listed dataset covers them; other days are kept
+    done = caches["glorys"][1]
+    done[1:3] = 2
+    pipeline.cmd_pull(cfg, opener=fake)
+    assert pipeline.cmd_pull.summary["ok"] == 1 and (np.asarray(done[...]) == 1).all()
     meta = pipeline.cmd_assemble(cfg)
     ch = meta["channels"]
     for c in ["thetao_0m", "thetao_50m", "thetao_100m", "uo_0m", "zos", "VMDR_sin", "VMDR_cos", "VHM0",

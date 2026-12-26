@@ -6,9 +6,10 @@ missing anywhere in its (2 * pad + 1)^2 window.
     python -m naturenet.environment.fix_coverage -y config/environment/canada_env.yaml --pad 1 \\
         --tracks wolves=<movement.csv> caribou=<movement.csv>
 
-Writes <out_dir>/<tag>_fix_coverage.csv (track, month, n_fixes, state_possible, all_channels, one column per channel
+Writes <out_dir>/<tag>_fix_coverage.csv (track, month, n_fixes, n_all, state_possible, all_channels, one column per channel
 that is ever missing). Each fix uses its nearest scene, as env_data_format does; fixes further than --max-days from any
-scene are not counted. Months below --min-share are listed in a warning; the exit code stays 0.
+scene are left out of n_fixes and the shares but counted in n_all, and years that mostly lack scenes are listed in a
+warning. Months below --min-share are listed in a warning; the exit code stays 0.
 """
 import argparse
 import json
@@ -41,7 +42,7 @@ def fix_coverage(env_dir, tag, tracks, pad=1, max_days=8):
     idx = idx[idx["complete"].astype(bool)].sort_values("date").reset_index(drop=True)
     if idx.empty:
         raise ValueError(f"no complete scene in {env_dir}")
-    parts = []
+    parts, n_all = [], []
     for name, path in tracks.items():
         if not os.path.exists(path):
             print(f"WARNING: {name}: {path} not found; skipped")
@@ -55,6 +56,11 @@ def fix_coverage(env_dir, tag, tracks, pad=1, max_days=8):
                               r=np.floor((g["lat_bounds"][1] - d["latitude"]) / g["res_deg"]).astype(int).values,
                               c=np.floor((d["longitude"] - g["lon_bounds"][0]) / g["res_deg"]).astype(int).values))
         use = (days <= max_days) & p["r"].between(0, ny - 1).values & p["c"].between(0, nx - 1).values
+        n_all.append(p.groupby(["track", "month"]).size())
+        lost = pd.Series(~use).groupby(day.dt.year.values).agg(["mean", "size"])
+        if (lost["mean"] > 0.5).any():
+            print(f"WARNING: {name}: most fixes have no usable scene in "
+                  + ", ".join(f"{y} ({v:.0%} of {int(n)})" for y, v, n in lost[lost["mean"] > 0.5].itertuples()))
         print(f"{name}: {use.sum()} of {len(p)} fixes are inside the box and within {max_days} d of a scene")
         parts.append(p[use])
     if not parts:
@@ -71,7 +77,9 @@ def fix_coverage(env_dir, tag, tracks, pad=1, max_days=8):
     v = pd.DataFrame(vals, columns=["state_possible", "all_channels", *chans])
     v = v[[c for c in v if c in ("state_possible", "all_channels") or not v[c].all()]]
     t = pd.concat([fx[["track", "month"]], v], axis=1).groupby(["track", "month"])
-    return pd.concat([t.size().rename("n_fixes"), t.mean()], axis=1).reset_index()
+    # n_all also counts fixes outside the box or without a scene in time: the shares above are of n_fixes only
+    return pd.concat([t.size().rename("n_fixes"), pd.concat(n_all).rename("n_all"), t.mean()], axis=1).fillna(
+        {"n_fixes": 0}).rename_axis(["track", "month"]).reset_index()
 
 
 def main(argv=None):

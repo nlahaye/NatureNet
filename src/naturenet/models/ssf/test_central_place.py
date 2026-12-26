@@ -174,3 +174,44 @@ def test_replicas_and_pooling(built):
     p = pd.read_csv(os.path.join(d, "pooled.csv")).set_index("feature")
     assert (p["n_replicas"] == 3).all() and 0 < p.loc["sst", "beta_pooled"] < p.loc["sst", "beta"] * 1.05
     assert build_issf.run(dict(cfg, out_dir=os.path.join(d, "rep9"), replica=9)) is None
+
+
+def test_states_as_feature(built):
+    """States sampled from rasters match the field, and the benchmark uses them as categories."""
+    rasterio = pytest.importorskip("rasterio")
+    d, cfg, _, _ = built
+    sd = os.path.join(d, "states")
+    os.makedirs(sd, exist_ok=True)
+    idx = pd.read_csv(os.path.join(d, "idx.csv"))
+    for t, p in zip(idx["t"], idx["path"]):
+        a = np.asarray(zarr.load(p))[0]
+        s = np.where(a < -100, -1, np.clip(np.floor(a + 4), 0, 7) / 1000).astype("f4")[:, :78]
+        with rasterio.open(os.path.join(sd, f"s_t{t}_8clusters.tif"), "w", driver="GTiff", height=s.shape[0],
+                           width=s.shape[1], count=1, dtype="float32") as f:
+            f.write(s, 1)
+    env = dict(cfg["environment"], states=dict(template=os.path.join(sd, "s_t{t}_*clusters.tif")))
+    man = build_issf.run(dict(cfg, environment=env, out_dir=os.path.join(d, "st")))
+    t = pd.read_csv(man["choices"])
+    ok = t["sst"].notna() & t["state"].notna()
+    assert ok.mean() > 0.8 and t.loc[t["sst"].isna(), "state"].isna().all() and "state__nullyr" in t
+    assert np.array_equal(t.loc[ok, "state"], np.clip(np.floor(t.loc[ok, "sst"] + 4), 0, 7))
+    assert t.groupby("stratum_id")["log_sl_prev"].nunique().max() == 1
+    s = run_choice_benchmark.run(dict(
+        manifest=os.path.join(d, "st", "toy_issf_manifest.json"), group_col="trip_year", n_folds=3,
+        incomplete="alternative", categorical=dict(state={}, state__nullyr={}), baseline="m",
+        models=dict(m=["sl"], states=["sl", "state"], wrong=["sl", "state__nullyr"]),
+        comparisons=[["states", "wrong"]], bootstrap=dict(n=200), out_dir=os.path.join(d, "bst")))
+    assert s["models"]["states"]["vs_m"]["ci95"][0] > 0 and s["comparisons"]["states_vs_wrong"]["ci95"][0] > 0
+
+
+def test_fit_converges_with_collinear_features():
+    from naturenet.models.ssf import clogit
+    rng = np.random.default_rng(0)
+    n, a = 800, 10
+    x = rng.normal(size=(n * a, 2))
+    df = pd.DataFrame(dict(stratum_id=np.repeat(np.arange(n), a), alt_id=np.tile(np.arange(a), n),
+                           x=x[:, 0], y=x[:, 0] + 1e-3 * x[:, 1]))
+    u = (0.7 * df["x"] + rng.gumbel(size=len(df))).to_numpy().reshape(n, a)
+    df["chosen"] = (np.arange(a) == u.argmax(1)[:, None]).ravel().astype(int)
+    f = clogit.fit(df, ["x", "y"], l2=1e-3)
+    assert f.converged and f.beta.sum() == pytest.approx(clogit.fit(df, ["x"]).beta[0], abs=0.02)

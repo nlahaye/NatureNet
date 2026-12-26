@@ -20,6 +20,8 @@ Config::
       null_year: {suffix: __nullyr, max_age_days: 3, min_cover: 0.9, channels: null}   # optional control: the same
                                     # end points and days of year in another year (one shift per track), so a model
                                     # can be tested against "same place and season, wrong ocean"
+      states: {template: "/data/.../cop_env_nes_t{t}.zarr.no_heir.clust.data_*clusters.no_geo.tif", scale: 1000}
+                                    # optional: SIT-FUSE cluster id of every end point (column state; {t} = scene_index t)
     central_place: true             # d_home_km, trip_day, trip_year (candidates.add_central_place)
     replica: null                   # k: use the k-th location-error copy (uids <uid>__augk) of an augmented CSV
     regularize_h: null              # resample movement_csv first (needed for augmented CSVs at a finer step)
@@ -101,6 +103,9 @@ def run(cfg, force=False):
             tab = annotate(tab, st, chans, time_col=tcol)
             future_frac = float(tab["_future_info"].mean())
             feats += chans
+            if env.get("states"):
+                tab["state"] = sample_states(tab, st, tab[tcol], env["states"])
+                feats.append("state")
             if env.get("null_year"):
                 tab, names, null_info = annotate_null_year(tab, env, chans, st, tcol, int(cfg.get("seed", 0)))
                 feats += names
@@ -198,11 +203,45 @@ def annotate_null_year(tab, env, chans, st, tcol, seed):
     for c in dyn:
         tab[c + suf] = np.where(done, v[c], np.nan)
         names.append(c + suf)
+    if env.get("states"):
+        tab["state" + suf] = np.where(done, sample_states(tab, ns, shifted, env["states"]), np.nan)
+        names.append("state" + suf)
     low = [u for u, (_, c) in used.items() if c < cover]
     if low or len(used) < tab["uid"].nunique():
         print(f"WARNING: null year: {len(low)} tracks below min_cover, {tab['uid'].nunique() - len(used)} without "
               "another year")
     return tab, names, dict(channels=dyn, suffix=suf, year_shift={u: s for u, (s, _) in used.items()})
+
+
+def sample_states(tab, st, times, spec):
+    """SIT-FUSE cluster id (raster value * scale) at every end point, from the raster of the scene ``st`` picks for its
+    time. NaN without a raster, over land or outside the grid. Rasters are north-up like the scenes and may lack the
+    last rows / columns when those hold no valid pixel."""
+    import glob
+    import warnings
+
+    import rasterio
+    r, c, inside = st.rowcol(tab["latitude"].to_numpy(), tab["longitude"].to_numpy())
+    pick, _ = st.scene_for(times)
+    out = np.full(len(tab), np.nan, np.float32)
+    lost = 0
+    js = np.unique(pick[(pick >= 0) & inside])
+    for j in js:
+        hits = glob.glob(spec["template"].replace("{t}", str(int(st.index["t"].iat[j]))))
+        if not hits:
+            lost += 1
+            continue
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")          # no georeferencing in *.no_geo.tif
+            with rasterio.open(max(hits, key=os.path.getmtime)) as src:
+                a = src.read(1)
+        m = np.flatnonzero((pick == j) & inside)
+        m = m[(r[m] < a.shape[0]) & (c[m] < a.shape[1])]
+        v = a[r[m], c[m]].astype(float)
+        out[m] = np.where(np.isfinite(v) & (v >= 0), np.rint(v * float(spec.get("scale", 1000))), np.nan)
+    if lost:
+        print(f"WARNING: no state raster for {lost}/{len(js)} scenes")
+    return out
 
 
 def uid_indicator(tab, spec):
