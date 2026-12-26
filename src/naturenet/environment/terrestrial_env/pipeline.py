@@ -66,8 +66,7 @@ gridded over channel x year in a local-launcher plan. ``assemble`` builds one (C
 using only data at or before the scene date (latest product within ``max_age_days``); env_meta records per-channel
 ``future_information`` (none / within_window / retrospective / epoch / snapshot) for the coverage audit and
 SceneStack. Disturbance windows use only layers strictly before the scene year; roads are a present-day snapshot.
-``dynamic.<ch>.gap_fill: true`` fills missing cells (cloud, QA) with the newest earlier value within max_age_days;
-ndvi_anomaly then uses the climatology of the date each value was observed.
+``dynamic.<ch>.gap_fill: true`` fills missing cells (cloud, QA) with the newest earlier value within max_age_days.
 Missing inputs warn and leave NaN (scene ``complete`` false if any non-static channel is entirely missing).
 """
 from __future__ import annotations
@@ -819,33 +818,16 @@ def _latest(dates, files, t, max_age_days):
     return files[i], (t - dates[i]).days
 
 
-def _latest_valid(dates, files, t, max_age_days, return_age=False):
-    """Per cell, the newest valid value at or before t within max_age_days (fills cloud gaps from the past only).
-    return_age: also the age in days of the value used in each cell (NaN where nothing was found)."""
-    out = age = None
+def _latest_valid(dates, files, t, max_age_days):
+    """Per cell, the newest valid value at or before t within max_age_days (fills cloud gaps from the past only)."""
+    out = None
     for i in range(dates.searchsorted(t, side="right") - 1, -1, -1):
-        a_days = (t - dates[i]).days
-        if a_days > max_age_days:
+        if (t - dates[i]).days > max_age_days:
             break
         a = np.load(files[i])
-        if out is None:
-            out, age = np.full(a.shape, np.nan, np.float32), np.full(a.shape, np.nan, np.float32)
-        new = ~np.isfinite(out) & np.isfinite(a)
-        out[new], age[new] = a[new], a_days
+        out = a if out is None else np.where(np.isfinite(out), out, a)
         if np.isfinite(out).all():
             break
-    return (out, age) if return_age else out
-
-
-def _anomaly_of_filled(values, age, t, clim, bin_days=16):
-    """values minus the climatology of the day-of-year bin each value was OBSERVED in. The scene date's own bin would
-    compare an autumn value with the winter mean, and has no mean at all where winter is never cloud / snow free."""
-    out = np.full(values.shape, np.nan, np.float32)
-    for a in np.unique(age[np.isfinite(age)]):
-        b = ((t - pd.Timedelta(days=int(a))).day_of_year - 1) // bin_days
-        if b in clim:
-            m = age == a
-            out[m] = values[m] - clim[b][m]
     return out
 
 
@@ -976,22 +958,22 @@ def assemble(cfg, force=False):
             force = True
     scene_dir = os.path.join(od, "scenes")
     os.makedirs(scene_dir, exist_ok=True)
-    rows, cover, ages = [], [], []
+    rows, cover = [], []
     for d in days:
         # t = days since time.start ({i} of env_data_format scene_file_template; date in the scene index)
         path = os.path.join(scene_dir, f"{tag}_t{int((d - t0).days)}.zarr")
-        layers, complete, cell_age = {}, True, {}
+        layers, complete = {}, True
         for ch in dyn:
             dts, fs = cached[ch]
             f, a = _latest(dts, fs, d, info[ch]["max_age_days"]) if len(dts) else (None, None)
             if f and dyn[ch].get("gap_fill"):
-                layers[ch], cell_age[ch] = _latest_valid(dts, fs, d, info[ch]["max_age_days"], return_age=True)
+                layers[ch] = _latest_valid(dts, fs, d, info[ch]["max_age_days"])
             else:
                 layers[ch] = np.load(f) if f else np.full(grid.shape, np.nan, np.float32)
             if f is None or not np.isfinite(layers[ch]).any():
                 complete = False
             if age:
-                layers[f"{ch}_age_days"] = cell_age.get(ch, np.full(grid.shape, np.nan if a is None else a, np.float32))
+                layers[f"{ch}_age_days"] = np.full(grid.shape, np.nan if a is None else a, np.float32)
         if feats.get("snow_persistence"):
             sp = feats["snow_persistence"]
             dts, fs = cached.get(sp.get("source", "snow"), (pd.DatetimeIndex([]), []))
@@ -1006,10 +988,7 @@ def assemble(cfg, force=False):
         if clim is not None:
             cl, src = clim
             b = (d.day_of_year - 1) // 16
-            if src in cell_age:
-                layers["ndvi_anomaly"] = _anomaly_of_filled(layers[src], cell_age[src], d, cl)
-            else:
-                layers["ndvi_anomaly"] = (layers[src] - cl[b]) if b in cl else np.full(grid.shape, np.nan, np.float32)
+            layers["ndvi_anomaly"] = (layers[src] - cl[b]) if b in cl else np.full(grid.shape, np.nan, np.float32)
         if lc_names:
             y = select_epoch(sorted(lcs), d.year, (cfg.get("landcover") or {}).get("select", "nearest"))
             for n in lc_names:
@@ -1031,24 +1010,20 @@ def assemble(cfg, force=False):
         layers.update(static)
         ok_c = np.stack([np.isfinite(layers[c]) for c in order])
         cover.append([*ok_c.mean((1, 2)), ok_c.all(0).mean()])
-        ages.append({f"{ch}_mean_age_days": float(np.nanmean(v)) if np.isfinite(v).any() else np.nan
-                     for ch, v in cell_age.items()})
         if not os.path.exists(path) or force:
             cube = np.stack([np.asarray(layers[c], np.float32) for c in order])
             cube[~np.isfinite(cube)] = fillv
             store.save_scene(path, cube, attrs=dict(date=str(d.date()), channels=order))
         rows.append(dict(t=int((d - t0).days), date=str(d.date()), path=path, complete=bool(complete)))
-    _write_channel_coverage(cfg, order, rows, cover, ages)
+    _write_channel_coverage(cfg, order, rows, cover)
     return _write_outputs(cfg, grid, order, static_names, rows, t0, fillv, info, fp)
 
 
-def _write_channel_coverage(cfg, order, rows, cover, ages=None):
-    """<tag>_channel_coverage.csv: share of valid cells per scene and channel, and of cells valid in every channel;
-    <ch>_mean_age_days of the values used for gap-filled channels."""
+def _write_channel_coverage(cfg, order, rows, cover):
+    """<tag>_channel_coverage.csv: share of valid cells per scene and channel, and of cells valid in every channel."""
     cv = pd.DataFrame(cover, columns=list(order) + ["all_channels"])
     cv.insert(0, "date", [r["date"] for r in rows])
-    pd.concat([cv, pd.DataFrame(ages or [{}] * len(cv))], axis=1).to_csv(
-        os.path.join(cfg["out_dir"], f"{cfg['tag']}_channel_coverage.csv"), index=False, float_format="%.4f")
+    cv.to_csv(os.path.join(cfg["out_dir"], f"{cfg['tag']}_channel_coverage.csv"), index=False, float_format="%.4f")
     m = cv.drop(columns="date").mean()
     log.info("mean share of valid cells: %s", ", ".join(f"{c}={v:.2f}" for c, v in m.items()))
     empty = [c for c in order if m[c] == 0]

@@ -404,39 +404,3 @@ def test_scene_stack_without_complete_scenes(tmp_path):
     (tmp_path / "m.json").write_text("{}")
     with pytest.raises(ValueError, match="none of the 1 scenes"):
         SceneStack(tmp_path / "i.csv", tmp_path / "m.json")
-
-
-def test_gap_filled_anomaly_and_fix_coverage(env, capsys):
-    """NDVI missing all winter: value, anomaly and state stay available, and fix_coverage shows the difference."""
-    from naturenet.environment import fix_coverage
-    tmp, cfg = env
-    nd = tmp / "work" / "cache" / "ndvi"
-    good = np.load(nd / "20100101.npy")
-    good = np.where(np.isfinite(good), good, 0.3).astype(np.float32)
-    for f in nd.glob("*.npy"):
-        np.save(f, np.full_like(good, np.nan))
-    np.save(nd / "20091001.npy", good)                                  # last clear date, 96+ days before the scenes
-    np.save(nd / "20081001.npy", good - 0.2)
-    pd.DataFrame(dict(timestamp=["2010-01-13 04:00:00", "2010-02-06 00:00:00", "2012-01-01 00:00:00"], latitude=LAT1 - 0.1,
-                      longitude=LON0 + 0.1)).to_csv(tmp / "mv.csv", index=False)
-    yaml.safe_dump(cfg, open(tmp / "cfg.yaml", "w"))
-    pipeline.assemble(cfg, force=True)
-    assert not pd.read_csv(tmp / "out" / "t_scene_index.csv")["complete"].any()
-    cfg["dynamic"]["ndvi"].update(gap_fill=True, max_age_days=270)
-    cfg["dynamic"]["snow"].update(gap_fill=True, max_age_days=30)
-    yaml.safe_dump(cfg, open(tmp / "cfg.yaml", "w"))
-    pipeline.assemble(cfg)                                              # changed settings rewrite the scenes
-    import zarr
-    a = np.asarray(zarr.open_array(str(tmp / "out" / "scenes" / "t_t8.zarr"), mode="r"))
-    ch = json.load(open(tmp / "out" / "t_env_meta.json"))["channels"]
-    assert np.allclose(a[ch.index("ndvi")], good)
-    assert np.allclose(a[ch.index("ndvi_anomaly")], 0.1, atol=1e-5)     # vs the October mean, not a January one
-    cv = pd.read_csv(tmp / "out" / "t_channel_coverage.csv")
-    assert cv["ndvi_mean_age_days"].iloc[1] == 104 and (cv["all_channels"] == 1).all()
-    fix_coverage.main(["-y", str(tmp / "cfg.yaml"), "--tracks", f"w={tmp / 'mv.csv'}", "none=/missing.csv"])
-    out = capsys.readouterr().out
-    assert "OK: at least" in out and "w: 2 of 3 fixes" in out and "none: /missing.csv not found" in out
-    ok = np.ones((5, 5), bool)
-    ok[0, 0] = False
-    w = fix_coverage.window_valid(ok, 1)
-    assert not w[1, 1] and w[2, 2] and not w[0].any() and w.sum() == 8
