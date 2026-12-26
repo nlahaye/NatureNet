@@ -192,7 +192,15 @@ def scene_files(yml_conf, cal=None):
     if missing:
         print(f"WARNING: {len(missing)}/{len(cal)} scene files missing (allow_missing_scenes), e.g. t={missing[:10]}")
     if not files:
-        raise ValueError("No scene files found")
+        tmpl = yml_conf.get("scene_file_template")
+        folder = os.path.dirname(tmpl or yml_conf.get("glob_start") or "")
+        hint = ""
+        if tmpl and ".clust.data" in tmpl and ".no_heir" not in tmpl and \
+                glob.glob(tmpl.replace(".clust.data", ".no_heir.clust.data").replace("{i}", "*")):
+            hint = ("; the folder has .no_heir.clust.data rasters only (no child heads were trained): use that name with "
+                    "cluster_level: parent, label_input: parent")
+        raise ValueError(f"No scene files found for {tmpl or yml_conf.get('glob_start')} "
+                         f"(folder {'exists' if os.path.isdir(folder) else 'missing'}){hint}")
     return files
 
 
@@ -246,6 +254,28 @@ def _land_fill(yml_conf):
     return np.nan if (v is None or (isinstance(v, str) and v.lower() == "nan")) else float(v)
 
 
+def _env_shape(yml_conf):
+    """(H, W) of the environment grid for SIT-FUSE label rasters (env_meta_json grid.shape), else None."""
+    if not yml_conf.get("sit_fuse_output", False) or not yml_conf.get("env_meta_json"):
+        return None
+    with open(yml_conf["env_meta_json"]) as f:
+        shape = (json.load(f).get("grid") or {}).get("shape")
+    return tuple(int(v) for v in shape) if shape else None
+
+
+def _pad_to(dat, shape, fname=""):
+    """SIT-FUSE rasters start at the scene's top-left pixel but end at the last valid row / column. Pad the missing
+    bottom rows / right columns with -1 (invalid); otherwise the map would be stretched over the whole extent."""
+    h, w = dat.shape[-2:]
+    if (h, w) == tuple(shape):
+        return dat
+    if h > shape[0] or w > shape[1]:
+        raise ValueError(f"{fname}: raster {(h, w)} is larger than the environment grid {tuple(shape)} (env_meta_json)")
+    print(f"PADDED {fname}: {(h, w)} -> {tuple(shape)} (no valid pixels at the bottom / right edge)")
+    pad = [(0, 0)] * (dat.ndim - 2) + [(0, shape[0] - h), (0, shape[1] - w)]
+    return np.pad(dat, pad, constant_values=-1)
+
+
 def _load_scenes(yml_conf, files, apply_mask=True):
     """{t: scene} for the given {t: file}, loaded one at a time (only the scenes the tracks use).
     store_paths: True keeps the file names instead of the arrays (no loading, no mask)."""
@@ -259,11 +289,14 @@ def _load_scenes(yml_conf, files, apply_mask=True):
         mask_ds = gdal.Open(yml_conf["mask_path"])
         initial_water_mask = mask_ds.ReadAsArray()
     land = None
+    shape = _env_shape(yml_conf)
 
     scenes = {}
     for t in sorted(files):
         fname = files[t]
         dat, gt = _load_scene(fname)
+        if shape is not None:
+            dat = _pad_to(dat, shape, os.path.basename(fname))
         if chan is not None:
             if dat.ndim != 3:
                 raise ValueError(f"input_channels given but {fname} has shape {dat.shape}")
@@ -582,8 +615,10 @@ def merge_compressed_maps(yml_conf):
     if missing:
         print(f"WARNING: no env maps for {len(missing)} keys: {missing[:10]}")
 
-    with open(out_fle, "wb") as f:
+    # Renamed when complete: an interrupted write must not look like a finished step
+    with open(out_fle + ".tmp", "wb") as f:
         pickle.dump(final_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(out_fle + ".tmp", out_fle)
 
 
 def run(yml_conf):

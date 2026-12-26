@@ -5,7 +5,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `models.ssf.choice_features`: extra reward features on an existing iSSF table (squares, terrain position, climb, darkness,
+  season, familiarity, all scene channels, scene and grid cell of each end point).
+- `models.ssf.run_choice_benchmark`: parquet tables, `join` for extra feature tables, and named feature `groups`.
+- `environment.state_cube`, `environment.state_diagnostics`, `models.ssf.cluster_levels`: what the SIT-FUSE states follow in
+  space and time, and how much of each variable survives by number of clusters, clustered inputs and an extra layer (k-means splits or labels of
+  trained SIT-FUSE child heads).
+- `naturenet.environment.fix_coverage`: share of animal fixes per month whose pixel can get a SIT-FUSE state, with the
+  channels that block it. Read-only; run after `assemble` and before training.
+
 ### Fixed
+- `telemetry.audit`: `export.method: chain` follows each fix by the next one at the timestep (+- tolerance). Fixed slots
+  (still the default) alias with collars on a nearby schedule, e.g. 7 h or 9 h collars in an 8 h export.
+- `env_data_format`: the merged state maps appear only when complete.
+- `terrestrial_env`: with `gap_fill`, `ndvi_anomaly` uses the climatology of the date each value was observed. It used
+  the scene date's, which is undefined where winter is never clear, so the channel stayed empty after NDVI was filled.
+  `<tag>_channel_coverage.csv` adds the mean age of gap-filled values.
+- `env_data_format`: with `env_meta_json`, SIT-FUSE label rasters that end before the grid's last row / column are padded
+  with invalid cells (they were stretched over the full extent when states were looked up). The "No scene files found"
+  error names the pattern and points to the `.no_heir` rasters when only those exist.
 - `telemetry.ingest` / `telemetry.schema`: the marine telemetry changes (location errors, dive records, marine readers,
   `species` filter, `config_sha`) are back; whole-file copies of the terrestrial versions had replaced them.
 - `terrestrial_env`: empty or unreadable cached rasters are rebuilt, a channel that comes out empty everywhere is an error,
