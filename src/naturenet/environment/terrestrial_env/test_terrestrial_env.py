@@ -440,3 +440,25 @@ def test_gap_filled_anomaly_and_fix_coverage(env, capsys):
     ok[0, 0] = False
     w = fix_coverage.window_valid(ok, 1)
     assert not w[1, 1] and w[2, 2] and not w[0].any() and w.sum() == 8
+
+
+def test_track_mask_keeps_only_near_cells(env, tmp_path):
+    """Masked run: same values near the tracks, fill elsewhere, small caches; other settings are refused."""
+    import zarr
+    tmp, cfg = env
+    full = SceneStack(str(tmp / "out" / "t_scene_index.csv"), str(tmp / "out" / "t_env_meta.json"))
+    csv = tmp_path / "trk.csv"
+    pd.DataFrame(dict(latitude=[LAT1 - 0.105], longitude=[LON0 + 0.105])).to_csv(csv, index=False)
+    c2 = dict(cfg, out_dir=str(tmp_path / "out2"), work_dir=str(tmp_path / "work2"),
+              mask=dict(tracks=[str(csv)], buffer_km=3))
+    for f in (pipeline.build_static, pipeline.build_dynamic, pipeline.build_landcover, pipeline.assemble):
+        f(c2)
+    m = pipeline.near_tracks(c2)
+    assert m[10, 10] and not m[0, 0] and 0 < m.sum() < m.size / 2
+    st = SceneStack(str(tmp_path / "out2" / "t_scene_index.csv"), str(tmp_path / "out2" / "t_env_meta.json"))
+    a, b = full.scene(1), st.scene(1)
+    assert st.channels == full.channels and np.array_equal(a[:, m], b[:, m]) and (b[:, ~m] == st.meta["fill_value"]).all()
+    assert np.load(pipeline._cached_dates(c2, "ndvi")[1][0]).shape == (m.sum(),)
+    assert np.asarray(zarr.open_array(st.index["path"].iat[0], mode="r")).shape[1:] == m.shape
+    with pytest.raises(ValueError, match="other grid"):
+        pipeline.near_tracks(dict(c2, mask=dict(tracks=[str(csv)], buffer_km=5)))
