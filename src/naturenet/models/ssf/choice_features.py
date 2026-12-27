@@ -11,6 +11,10 @@ below, and writes parquet. Nothing is refitted or redrawn, so scores stay compar
 ``climb_abs``        |elevation change from the step start| (km); the signed change equals elevation within a choice set
 ``tpi``              elevation minus the mean within ``tpi_km`` (ridge > 0, valley < 0)
 ``<ch>_log``         log1p for distances (``log: [road_dist_km_all]``)
+``<v>_t<m>``         elevation, slope, north, tpi (1 km) and climb averaged over squares of <m> metres read straight from the
+                     30 m elevation tiles, whatever the scene grid (``fine_terrain``; ``_t30`` = the pixel itself)
+``sub_<v>``          30 m terrain summarised inside the scene cell of the end point (``fine_terrain.summary``): ``slope``
+                     (mean, degrees), ``steep`` and ``north`` (shares of the cell), ``relief`` (height range, m)
 ``dark``             share of the step with the sun below the horizon (0-1; constant within a choice set)
 ``season_sin/_cos``  day of year on a circle (constant within a choice set)
 ``fam_log_n``        log1p of this animal's own earlier fixes within ``radius_km`` of the end point
@@ -30,6 +34,8 @@ Config::
     square: [elevation, slope, ndvi]
     log: [road_dist_km_all]
     tpi_km: 5
+    fine_terrain: {dem: {paths: [".../NASADEM_HGT_*.tif"]}, cells_m: [0, 100, 250],
+                   summary: {steep_deg: 20, flat_deg: 5}}
     familiarity: {movement_csv: ..., radius_km: 1.0, lag_days: 7, min_history_days: 30}
     out_dir: ...
 """
@@ -112,6 +118,41 @@ def terrain_position(elev, res_deg, lat_mid, km):
     return np.where(ok & (w > 0), elev - s / np.maximum(w, 1e-9), np.nan).astype(np.float32)
 
 
+def fine_terrain(tab, cfg):
+    """Terrain at the exact start and end points for each averaging size (``cells_m``; 0 = the pixel itself)."""
+    import glob
+    from naturenet.telemetry.cell_size import TERRAIN, terrain_at
+    cells = [int(c) for c in cfg.get("cells_m", [0])]
+    if cfg["dem"].get("paths") and not any(glob.glob(p) for p in cfg["dem"]["paths"]):
+        print(f"WARNING: no elevation tiles match {cfg['dem']['paths']}; no fine terrain features")
+        return tab, dict(cells_m=[])
+    end = terrain_at(tab["latitude"].to_numpy(float), tab["longitude"].to_numpy(float), cells, cfg["dem"])
+    first = tab.drop_duplicates("stratum_id")
+    start = terrain_at(first["lat_start"].to_numpy(float), first["lon_start"].to_numpy(float), cells, cfg["dem"])
+    pos = pd.Series(np.arange(len(first)), first["stratum_id"]).loc[tab["stratum_id"]].to_numpy()
+    new = {}
+    for c in cells:
+        s = f"_t{c or 30}"
+        for k, v in enumerate(TERRAIN):
+            new[{"elev": "elevation"}.get(v, v) + s] = end[c][:, k]
+        new["climb" + s] = np.abs(end[c][:, 0] - start[c][pos, 0]) / 1000
+    d = pd.DataFrame(new, index=tab.index).astype(np.float32)
+    return pd.concat([tab, d], axis=1), dict(cells_m=[c or 30 for c in cells], missing_share=float(d.isna().any(axis=1).mean()))
+
+
+def cell_terrain(tab, st, cfg):
+    """30 m terrain summarised over the scene cell that holds each end point (the same for every point in a cell)."""
+    from naturenet.telemetry.cell_size import SUMMARY, terrain_in_cells
+    opt = cfg["summary"] if isinstance(cfg["summary"], dict) else {}
+    r, c, inside = st.rowcol(tab["latitude"].to_numpy(), tab["longitude"].to_numpy())
+    cell, back = np.unique(r[inside] * st.nx + c[inside], return_inverse=True)
+    v = terrain_in_cells(cell // st.nx, cell % st.nx, dict(lon_min=st.lon_min, lat_max=st.lat_max, res=st.res), cfg["dem"], **opt)
+    out = np.full((len(tab), len(SUMMARY)), np.nan, np.float32)
+    out[inside] = v[back]
+    d = pd.DataFrame(out, columns=[f"sub_{k}" for k in SUMMARY], index=tab.index)
+    return pd.concat([tab, d], axis=1), dict(opt, cells=len(cell), missing_share=float(d.isna().any(axis=1).mean()))
+
+
 def add_features(tab, st, cfg):
     """Return (table with the derived columns, info dict). ``st``: SceneStack or None (movement / time features only)."""
     tab, info = tab.reset_index(drop=True).copy(), {}
@@ -143,6 +184,14 @@ def add_features(tab, st, cfg):
             if cfg.get("tpi_km"):
                 tp = terrain_position(e, st.res, (st.lat_min + st.lat_max) / 2, float(cfg["tpi_km"]))
                 tab["tpi"] = np.where(inside, tp[np.clip(r, 0, st.ny - 1), np.clip(c, 0, st.nx - 1)], np.nan)
+    ft = cfg.get("fine_terrain")
+    if ft:
+        tab, info["fine_terrain"] = fine_terrain(tab, ft)
+        if ft.get("summary") and info["fine_terrain"]["cells_m"]:
+            if st is None:
+                print("WARNING: no scenes, so no terrain summaries per scene cell")
+            else:
+                tab, info["terrain_summary"] = cell_terrain(tab, st, ft)
     info["square_centre"] = {}
     for c in cfg.get("square") or []:
         if c in tab:

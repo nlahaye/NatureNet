@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `telemetry.cell_size`: compare grid cell sizes on a set of tracks (steps that stay or move, GPS error, terrain detail,
+  held-out choice).
+- `environment.terrestrial_env`: optional `mask` keeps only cells near the tracks, so fine grids stay affordable.
+- `models.ssf.choice_features`: `fine_terrain`, terrain at the exact end points averaged over any square size, and
+  `fine_terrain.summary`, 30 m terrain summarised per scene cell (mean slope, steep share, north-facing share, relief).
 - `models.ssf.choice_features`: extra reward features on an existing iSSF table (squares, terrain position, climb, darkness,
   season, familiarity, all scene channels, scene and grid cell of each end point).
 - `models.ssf.run_choice_benchmark`: parquet tables, `join` for extra feature tables, and named feature `groups`.

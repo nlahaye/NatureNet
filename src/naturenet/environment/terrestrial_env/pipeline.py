@@ -17,6 +17,8 @@ Config::
     out_dir: /data/nlahaye/NatureNet/terrestrial/env/canada
     work_dir: /data/nlahaye/NatureNet/terrestrial/env/canada/work
     grid: {lon_bounds: [-125.0, -110.0], lat_bounds: [49.0, 60.0], res_deg: 0.01}
+    mask: {tracks: [/data/.../wolves_movement_2h.csv], buffer_km: 15}   # optional: keep only cells near the tracks, so a
+                                                # fine grid needs little disk; other cells get fill_value
     time: {start: 2002-01-01, end: 2015-12-31, every_days: 8}
     workers: 8
     static:
@@ -132,11 +134,60 @@ def cache_path(cfg, channel, date):
     return os.path.join(cfg["work_dir"], "cache", channel, f"{pd.Timestamp(date):%Y%m%d}.npy")
 
 
-def _save_npy(path, a):
+def near_tracks(cfg):
+    """Boolean grid of the cells within ``mask.buffer_km`` of any fix in ``mask.tracks``, or None without ``mask``.
+
+    Cached in work_dir/near_tracks.npz with the settings that made it: caches and scenes hold only these cells, so a
+    changed grid, buffer or track list needs a new work_dir and out_dir (checked here)."""
+    spec = cfg.get("mask")
+    if not spec:
+        return None
+    from scipy.ndimage import distance_transform_edt
+    grid = make_grid(cfg)
+    p = os.path.join(cfg["work_dir"], "near_tracks.npz")
+    key = json.dumps(dict(grid=grid.to_dict(), tracks=sorted(map(str, spec["tracks"])), buffer_km=float(spec["buffer_km"])))
+    if os.path.exists(p):
+        with np.load(p) as z:
+            if str(z["key"]) != key:
+                raise ValueError(f"{p} was made with other grid / mask settings; use a new work_dir and out_dir")
+            return np.unpackbits(z["bits"], count=grid.ny * grid.nx).reshape(grid.shape).astype(bool)
+    hit = np.zeros(grid.shape, bool)
+    for f in spec["tracks"]:
+        if not os.path.exists(f):
+            raise FileNotFoundError(f"mask.tracks: {f} not found (run the telemetry plan first)")
+        t = pd.read_csv(f, usecols=["latitude", "longitude"]).dropna()
+        r = np.floor((grid.lat_max - t["latitude"].to_numpy()) / grid.res).astype(int)
+        c = np.floor((t["longitude"].to_numpy() - grid.lon_min) / grid.res).astype(int)
+        k = (r >= 0) & (r < grid.ny) & (c >= 0) & (c < grid.nx)
+        if not k.all():
+            log.warning("%s: %d of %d fixes are outside the grid", f, int((~k).sum()), len(k))
+        hit[r[k], c[k]] = True
+    if not hit.any():
+        raise ValueError("mask.tracks: no fix falls inside the grid")
+    m = distance_transform_edt(~hit, sampling=(grid.dy_km(), float(np.mean(grid.dx_km())))) <= float(spec["buffer_km"])
+    os.makedirs(cfg["work_dir"], exist_ok=True)
+    tmp = f"{p}.{os.getpid()}.tmp.npz"                   # stages run in parallel; each writes the same content
+    np.savez_compressed(tmp, bits=np.packbits(m), key=np.array(key))
+    os.replace(tmp, p)
+    log.info("mask: %d of %d cells within %s km of a fix", int(m.sum()), m.size, spec["buffer_km"])
+    return m
+
+
+def _save_npy(path, a, mask=None):
+    """Float32 cache file; with ``mask`` only the masked cells, as a vector."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp.npy"
-    np.save(tmp, a.astype(np.float32))
+    np.save(tmp, (a if mask is None else a[mask]).astype(np.float32))
     os.replace(tmp, path)
+
+
+def _load_npy(path, mask=None):
+    a = np.load(path)
+    if mask is None or a.ndim != 1:
+        return a
+    out = np.full(mask.shape, np.nan, np.float32)
+    out[mask] = a
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ static
@@ -250,7 +301,7 @@ def _valid_count(a):
 def build_dynamic(cfg, channel=None, year=None, force=False):
     """Cache one raster per (channel, date). Cached rasters without any valid cell are rebuilt; a date whose files all
     fail to read is not cached. Exits with an error when files were processed but no raster has a valid cell."""
-    grid = make_grid(cfg)
+    grid, mask = make_grid(cfg), near_tracks(cfg)
     dyn = cfg.get("dynamic") or {}
     chans = [channel] if channel else list(dyn)
     work = os.path.join(cfg["work_dir"], "tmp")
@@ -309,7 +360,7 @@ def build_dynamic(cfg, channel=None, year=None, force=False):
                     os.remove(tmp)
         with np.errstate(invalid="ignore", divide="ignore"):
             if n_read:
-                _save_npy(cp, np.where(n > 0, s / n, np.nan))
+                _save_npy(cp, np.where(n > 0, s / n, np.nan), mask)
             elif os.path.exists(cp):
                 os.remove(cp)                      # an old empty raster: leave nothing, so a rerun retries it
         return ch, d, n_read, float((n > 0).mean())
@@ -495,7 +546,7 @@ def build_epochs(cfg, channel=None, year=None, force=False):
     ``value: area_m2`` (GHSL BUILT-S, m2 built-up per pixel) is turned into a built-up fraction of each target cell
     from the source pixel area; otherwise x * scale + offset within valid_range is averaged.
     """
-    grid = make_grid(cfg)
+    grid, mask = make_grid(cfg), near_tracks(cfg)
     done = []
     for name, spec in (cfg.get("epochs") or {}).items():
         if channel and name != channel:
@@ -530,7 +581,7 @@ def build_epochs(cfg, channel=None, year=None, force=False):
                 m = np.where(n > 0, s / n, np.nan)
             if spec.get("value") == "area_m2":
                 m = np.clip(m, 0.0, 1.0)
-            _save_npy(cp, m)
+            _save_npy(cp, m, mask)
             done.append((name, y))
             log.info("cached epoch %s %s", name, y)
     return done
@@ -577,7 +628,7 @@ def build_disturbance(cfg, year=None, force=False):
     spec = cfg.get("disturbance") or {}
     if not spec:
         return []
-    grid = make_grid(cfg)
+    grid, mask = make_grid(cfg), near_tracks(cfg)
     classes = spec.get("classes", {})
     valid = np.asarray(spec.get("valid_codes", []))
     jobs = []
@@ -615,7 +666,8 @@ def build_disturbance(cfg, year=None, force=False):
                 log.warning("disturbance %s %s: no valid pixels on the grid; not cached (rerun retries)", c, y)
                 continue
             with np.errstate(invalid="ignore", divide="ignore"):
-                _save_npy(os.path.join(cfg["work_dir"], "disturbance", f"{c}_{y}.npy"), np.where(n > 0, s / n, np.nan))
+                _save_npy(os.path.join(cfg["work_dir"], "disturbance", f"{c}_{y}.npy"), np.where(n > 0, s / n, np.nan),
+                          mask)
         return y
 
     with ThreadPoolExecutor(max_workers=int(cfg.get("workers", 4))) as ex:
@@ -647,7 +699,7 @@ def disturbance_features(cfg, t_year, cache):
         key = (c, y)
         if key not in cache:
             p = os.path.join(cfg["work_dir"], "disturbance", f"{c}_{y}.npy")
-            cache[key] = np.load(p) if os.path.exists(p) else None
+            cache[key] = _load_npy(p, cache.get("_mask")) if os.path.exists(p) else None
         return cache[key]
 
     lags = [int(b) for w in (spec.get("windows") or {}).values() for _, b in w]
@@ -819,7 +871,7 @@ def _latest(dates, files, t, max_age_days):
     return files[i], (t - dates[i]).days
 
 
-def _latest_valid(dates, files, t, max_age_days, return_age=False):
+def _latest_valid(dates, files, t, max_age_days, return_age=False, mask=None):
     """Per cell, the newest valid value at or before t within max_age_days (fills cloud gaps from the past only).
     return_age: also the age in days of the value used in each cell (NaN where nothing was found)."""
     out = age = None
@@ -827,7 +879,7 @@ def _latest_valid(dates, files, t, max_age_days, return_age=False):
         a_days = (t - dates[i]).days
         if a_days > max_age_days:
             break
-        a = np.load(files[i])
+        a = _load_npy(files[i], mask)
         if out is None:
             out, age = np.full(a.shape, np.nan, np.float32), np.full(a.shape, np.nan, np.float32)
         new = ~np.isfinite(out) & np.isfinite(a)
@@ -849,12 +901,12 @@ def _anomaly_of_filled(values, age, t, clim, bin_days=16):
     return out
 
 
-def _climatology(dates, files, bin_days=16):
+def _climatology(dates, files, bin_days=16, mask=None):
     """Mean per day-of-year bin over every cached year (uses all years: retrospective by construction)."""
     sums, cnts = {}, {}
     for d, f in zip(dates, files):
         b = (d.day_of_year - 1) // bin_days
-        a = np.load(f)
+        a = _load_npy(f, mask)
         ok = np.isfinite(a)
         if b not in sums:
             sums[b], cnts[b] = np.zeros(a.shape), np.zeros(a.shape)
@@ -927,7 +979,8 @@ def assemble(cfg, force=False):
             log.warning("epoch channel %s has no cached rasters (run the epochs stage); it will be NaN", name)
     epoch_names = list(cfg.get("epochs") or {})
     dist_names = disturbance_channels(cfg.get("disturbance") or {})
-    dist_cache = {}
+    mask = near_tracks(cfg)
+    dist_cache = {"_mask": mask}
     roads_p = os.path.join(cfg["work_dir"], "roads.npz")
     roads = ({k: v for k, v in np.load(roads_p).items() if not k.startswith("_")} if os.path.exists(roads_p)
              else {})
@@ -949,7 +1002,7 @@ def assemble(cfg, force=False):
     clim = None
     if feats.get("ndvi_anomaly"):
         src = feats["ndvi_anomaly"].get("source", "ndvi")
-        clim = (_climatology(*cached[src]) if src in cached and len(cached[src][0]) else {}), src
+        clim = (_climatology(*cached[src], mask=mask) if src in cached and len(cached[src][0]) else {}), src
         order.append("ndvi_anomaly")
     age = bool(feats.get("age_channels"))
     if age:
@@ -985,9 +1038,10 @@ def assemble(cfg, force=False):
             dts, fs = cached[ch]
             f, a = _latest(dts, fs, d, info[ch]["max_age_days"]) if len(dts) else (None, None)
             if f and dyn[ch].get("gap_fill"):
-                layers[ch], cell_age[ch] = _latest_valid(dts, fs, d, info[ch]["max_age_days"], return_age=True)
+                layers[ch], cell_age[ch] = _latest_valid(dts, fs, d, info[ch]["max_age_days"], return_age=True,
+                                                          mask=mask)
             else:
-                layers[ch] = np.load(f) if f else np.full(grid.shape, np.nan, np.float32)
+                layers[ch] = _load_npy(f, mask) if f else np.full(grid.shape, np.nan, np.float32)
             if f is None or not np.isfinite(layers[ch]).any():
                 complete = False
             if age:
@@ -997,7 +1051,7 @@ def assemble(cfg, force=False):
             dts, fs = cached.get(sp.get("source", "snow"), (pd.DatetimeIndex([]), []))
             m = (dts <= d) & (dts > d - pd.Timedelta(days=int(sp.get("days", 30))))
             if m.any():
-                st = np.stack([np.load(f) for f, k in zip(fs, m) if k])
+                st = np.stack([_load_npy(f, mask) for f, k in zip(fs, m) if k])
                 with np.errstate(invalid="ignore"):
                     frac = np.nanmean(np.where(np.isfinite(st), st > float(sp.get("threshold", 0.1)), np.nan), 0)
                 layers["snow_persistence"] = frac.astype(np.float32)
@@ -1019,7 +1073,7 @@ def assemble(cfg, force=False):
             ep = epochs.get(n, {})
             if ep:
                 y = select_epoch(list(ep), d.year, (cfg["epochs"][n] or {}).get("select", "latest_before"))
-                layers[n] = np.load(ep[y])
+                layers[n] = _load_npy(ep[y], mask)
                 layers[f"{n}_epoch_gap_years"] = np.full(grid.shape, d.year - y, np.float32)
             else:
                 layers[n] = layers[f"{n}_epoch_gap_years"] = np.full(grid.shape, np.nan, np.float32)
@@ -1030,12 +1084,15 @@ def assemble(cfg, force=False):
         layers.update(roads)
         layers.update(static)
         ok_c = np.stack([np.isfinite(layers[c]) for c in order])
-        cover.append([*ok_c.mean((1, 2)), ok_c.all(0).mean()])
+        inside = np.ones(grid.shape, bool) if mask is None else mask
+        cover.append([*(ok_c[:, inside].mean(1)), ok_c[:, inside].all(0).mean()])
         ages.append({f"{ch}_mean_age_days": float(np.nanmean(v)) if np.isfinite(v).any() else np.nan
                      for ch, v in cell_age.items()})
         if not os.path.exists(path) or force:
             cube = np.stack([np.asarray(layers[c], np.float32) for c in order])
             cube[~np.isfinite(cube)] = fillv
+            if mask is not None:
+                cube[:, ~mask] = fillv
             store.save_scene(path, cube, attrs=dict(date=str(d.date()), channels=order))
         rows.append(dict(t=int((d - t0).days), date=str(d.date()), path=path, complete=bool(complete)))
     _write_channel_coverage(cfg, order, rows, cover, ages)
@@ -1068,7 +1125,7 @@ def _write_outputs(cfg, grid, order, static_names, rows, t0, fillv, info, finger
             info[n] = dict(kind="static", future_information="none")
     meta = dict(tag=tag, channels=order, n_channels=len(order), static_channels=static_names,
                 derived_channels=[c for c in order if info.get(c, {}).get("kind") == "derived"],
-                grid=grid.to_dict(), fill_value=fillv, time_start=str(t0.date()), t_definition="days since time_start",
+                grid=grid.to_dict(), mask=cfg.get("mask"), fill_value=fillv, time_start=str(t0.date()), t_definition="days since time_start",
                 channel_info=info, sources=dict(static=(cfg.get("static") or {}), dynamic=(cfg.get("dynamic") or {}),
                                                 landcover=(cfg.get("landcover") or {}),
                                                 epochs=(cfg.get("epochs") or {}),
