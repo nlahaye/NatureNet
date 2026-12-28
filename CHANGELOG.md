@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.ssf.ring_candidates`: choice sets over map cells (stay, or distance ring x compass sector) for a subset of animals.
+- `models.irl.map_swirl`: SWIRL with one reward per hidden mode, linear in measured variables and / or class values, on those
+  choice sets, scored on held-out animals; class-state SWIRL (`swirl_ext`) on the same steps for reference.
+- `models.irl.map_swirl_known`: known-reward tests of that code on simulated animals.
 - `telemetry.cell_size`: compare grid cell sizes on a set of tracks (steps that stay or move, GPS error, terrain detail,
   held-out choice).
 - `environment.terrestrial_env`: optional `mask` keeps only cells near the tracks, so fine grids stay affordable.
