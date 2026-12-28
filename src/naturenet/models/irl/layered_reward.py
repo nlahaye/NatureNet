@@ -523,9 +523,11 @@ def summary(cfg):
 
 
 def movement_states(cfg):
-    """Held-out score of the HMM alone with other numbers of states, against the number used for the rewards. The choice is the
-    smallest number within ``min_gain`` of the best score, so states that add nothing on new animals are not carried along."""
-    used, out, split, least = int(cfg["hmm"]["states"]), [], "animal", float(cfg.get("min_gain", 0.001))
+    """Held-out score of the HMM alone with other numbers of states, against the number used for the rewards. The number is
+    chosen with the rule of the terrestrial studies (``map_swirl.choose_k``): from low to high, a larger one only when it beats the
+    chosen one on held-out animals."""
+    from .map_swirl import choose_k
+    used, out, split, bs = int(cfg["hmm"]["states"]), [], "animal", cfg.get("bootstrap") or {}
     fs = {int(os.path.basename(p)[1:]): os.path.join(p, "fits", f"hmm_{split}")
           for p in glob.glob(os.path.join(cfg["out_dir"], "hmm_states", "k*"))}
     fs[used] = os.path.join(cfg["out_dir"], "fits", f"hmm_{split}")
@@ -546,11 +548,9 @@ def movement_states(cfg):
     t = pd.DataFrame(out)
     t.to_csv(os.path.join(cfg["out_dir"], "hmm_states.csv"), index=False, float_format="%.5f")
     print(t.round(4).to_string(index=False))
-    pick = int(t.loc[t["logp"] >= t["logp"].max() - least, "states"].min())
-    r = t.set_index("states").loc[pick]
-    better = pick != used and bool(r["low_over_used"] > 0 and r["gain_over_used"] >= least)
-    v = dict(used=used, tested=[int(k) for k in d], best_score=int(t.loc[t["logp"].idxmax(), "states"]), smallest_as_good=pick,
-             repeat_plan_with=pick if better else None, still_rising_at_largest=bool(pick == max(d)),
+    c = choose_k(lambda x, y: grouped_bootstrap_gain(a, f"k{x}", f"k{y}", int(bs.get("n", 2000)), int(bs.get("seed", 0))), list(d))
+    v = dict(used=used, tested=[int(k) for k in d], best_score=int(t.loc[t["logp"].idxmax(), "states"]), **c,
+             repeat_plan_with=c["chosen_k"] if c["chosen_k"] > used else None,
              not_all_folds_converged=t.loc[t["folds_converged"] < t["folds"], "states"].astype(int).tolist())
     print(json.dumps(v, indent=1))
     write_json(cfg, "hmm_states.json", v)
