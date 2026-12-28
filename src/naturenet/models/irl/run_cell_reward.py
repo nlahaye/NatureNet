@@ -35,6 +35,9 @@ Config::
     horizon: 8
     l2: 0.001
     splits: {animal: {group: group_id, folds: 5}, year: {group: trip_year, folds: 8, purge: group_id}}
+                                # or, per split, {folds_csv: ..., column: ..., folds: 5}: fold per uid from a file (-1 = never held
+                                # out; uids not in the file are left out)
+    use_copies: 2               # optional: location-error copies used from the steps file (default all)
     seed: 0
     hmm: {states: 3, restarts: 3}
     simulate: {split: animal, n: 20, min_steps: 10}
@@ -166,6 +169,8 @@ class Data:
                       cfg["radius_km"], self.dev)
         self.w = np.flatnonzero(self.g.water)
         s = pd.read_parquet(steps_path(cfg))
+        if cfg.get("use_copies") is not None:
+            s = s[s["rep"] <= int(cfg["use_copies"])]
         self.st_all = len(s[s["rep"] == 0])
         ok = np.ones(len(s), bool)
         for k in cfg.get("require") or list(self.cells):
@@ -299,6 +304,16 @@ def fit_tentative_steps(s):
 
 
 def splits(s, sp, seed):
+    if sp.get("folds_csv"):
+        f = pd.read_csv(sp["folds_csv"], dtype={"uid": str}).set_index("uid")[sp["column"]]
+        f, own, out = s["uid"].map(f).to_numpy(float), (s["rep"] == 0).to_numpy(), []
+        for k in range(int(sp["folds"])):
+            te = f == k
+            tr = np.isfinite(f) & ~te
+            if sp.get("purge"):
+                tr &= ~s[sp["purge"]].astype(str).isin(set(s.loc[te, sp["purge"]].astype(str))).to_numpy()
+            out.append((np.flatnonzero(tr), np.flatnonzero(te & own)))
+        return out
     g = s[sp["group"]].astype(str)
     out = []
     for f in group_folds(g[s["rep"] == 0], int(sp["folds"]), seed):
@@ -411,7 +426,7 @@ def hmm(cfg, split):
         # training tracks: animals of the fold's training steps, with every step they have
         x = a[a["uid"].isin(set(keep["uid"].iloc[tr]))].reset_index(drop=True)
         mdl, res, *_ = _fit_one(x, dict(step_covs=[], trans=[]), n, dict(zeromass=False),
-                                dict(restarts=int(h.get("restarts", 3))), seed=k)
+                                dict(restarts=int(h.get("restarts", 3)), max_iter=int(h.get("max_iter", 500))), seed=k)
         p = mdl.unpack(res.x)
         b = np.cumsum(np.r_[p["mean"][0, 0], np.log1p(np.exp(p["mean"][1:, 0]))])
         mu, sd, kap = np.exp(b), np.exp(p["sd"][:, 0]), np.exp(p["kappa"])
@@ -435,7 +450,8 @@ def hmm(cfg, split):
                 f = (e / max(e.sum(), 1e-300)) @ G
             prior[i] = f
         np.savez_compressed(os.path.join(od, f"fold{k}.npz"), ctx=y["ctx"].to_numpy(), log_prior=np.log(np.clip(prior, 1e-12, None)),
-                            params=np.array([[v[c] for c in ("gamma_shape", "gamma_scale", "vm_kappa", "vm_mu")] for v in par]))
+                            params=np.array([[v[c] for c in ("gamma_shape", "gamma_scale", "vm_kappa", "vm_mu")] for v in par]),
+                            trans=G, start=d0 / d0.sum(), converged=bool(res.success))
         q = keep.iloc[te]
         pr = torch.as_tensor(np.log(np.clip(prior[pd.Index(y["ctx"]).get_indexer(q["ctx"])], 1e-12, None)))
         lp = []

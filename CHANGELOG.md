@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.irl.map_swirl`: one habitat reward for all modes (`share_reward`), more than two modes (`grow`, `max_iter_more`, choice of
+  their number), `k_of`, `reuse_from`, scoring on the animals of a second table (`new_animals`), `--model`. Stored fits stay valid.
+- `models.irl.mode_count_known`: known-answer tests for these. `models.ssf.ring_candidates`: optional `exclude_animals_of`.
+- `telemetry.rhythm_timing`: windows of long tracks for `telemetry.rhythms`, peak hours in solar time, light and moonlight,
+  whether peak hours repeat within an animal, and synchrony of pairs. `telemetry.rhythms`: same file as in the marine set.
+- `models.ssf.social_features`: partner position at the step start, the same on other days as a control, own home, solar time
+  and moonlight for ring choice tables. `ring_candidates`: optional `uids`.
+- `models.irl.map_swirl`: `clock` movement term, `slow_days` (lasting modes), `order_by`, `fold_by`, `switching` per model.
+  Results and stored fits of existing configs are unchanged.
+- `models.irl.mode_profiles`: when and in whom each mode occurs. `models.irl.social_known`: known-answer tests for these models.
 - `models.ssf.ring_candidates`: choice sets over map cells (stay, or distance ring x compass sector) for a subset of animals.
 - `models.irl.map_swirl`: SWIRL with one reward per hidden mode, linear in measured variables and / or class values, on those
   choice sets, scored on held-out animals; class-state SWIRL (`swirl_ext`) on the same steps for reference.

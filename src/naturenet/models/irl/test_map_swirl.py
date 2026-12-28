@@ -149,3 +149,78 @@ def test_slow_modes_hold_inside_windows_and_cross_gaps():
     assert np.isfinite(r["logp_total"]).all() and p["w"][0, 0] <= p["w"][1, 0] and p["S"].shape == (2, 0)
     assert "stay_x_solar_sin24" in r["problem"].move_names
 
+
+
+def test_shared_reward_more_modes_and_new_animals(world, tmp_path, capsys):
+    """Plan 16: one reward for all modes, growing the number of modes, reuse of finished fits, scoring on other animals."""
+    import yaml
+    o, tr, lay, _, grid = world
+    files = []
+    for name, keep in (("first", lambda u: u < "a05"), ("other", lambda u: u >= "a05")):
+        tab, info = build(tr[keep(tr["uid"])], grid, o["ring_edges_km"], 2.5, 4)
+        r, c = tab["cell"].to_numpy() // grid.nx, tab["cell"].to_numpy() % grid.nx
+        for k, v in lay.items():
+            tab[k] = v[r, c]
+        tab["group_id"] = np.where(tab["uid"].isin(["a00", "a05"]), "same pack", tab["uid"])
+        tab.to_parquet(tmp_path / f"{name}.parquet", index=False)
+        files.append(tmp_path / f"{name}.json")
+        files[-1].write_text(json.dumps(dict(choices=str(tmp_path / f"{name}.parquet"), ring_candidates=info)))
+    own = dict(move=["ring"], reward=["env"])
+    cfg = dict(manifest=str(files[0]), groups=dict(env=["hill", "forest"]), switching=["hill"], n_folds=2, l2_grid=[10], n_starts=1, max_iter=15,
+               models=dict(stay_rate=dict(move=["ring"]), measured=own), k=[1, 2], bootstrap=dict(n=50), out_dir=str(tmp_path / "a"))
+
+    def go(c, *arg):
+        (tmp_path / "c.yaml").write_text(yaml.safe_dump(c))
+        ms.main(["-y", str(tmp_path / "c.yaml"), *arg])
+        return capsys.readouterr().out
+    go(cfg, "--k", "1", "--k", "2")
+    more = dict(cfg, models=dict(cfg["models"], one=dict(own, share_reward="measured")), k=[1, 2, 3], k_of=dict(stay_rate=[1]), grow=True,
+                max_iter_more=20, reuse_from=str(tmp_path / "a" / "fits"), comparisons=[["measured", "one"]], out_dir=str(tmp_path / "b"))
+    out = go(more, "--k", "1")
+    assert out.count("copied from") == 4 and not list((tmp_path / "b" / "fits").glob("one_k1*"))
+    out = go(more, "--model", "measured", "--k", "2", "--k", "3")
+    assert out.count("copied from") == 2 and "to start from" not in out
+    out = go(more, "--k", "2", "--k", "3", "--summary")
+    s = json.load(open(tmp_path / "b" / "small_swirl_summary.json"))
+    assert "folds missing" not in out and "stay_rate_k2" not in s["models"] and "one_k1" not in s["models"]
+    assert {"measured_k3_vs_one_k3", "measured_k3_vs_measured_k2"} <= set(s["comparisons"]) and s["choice_of_k"]["measured"]["highest_k_tried"] == 3
+    assert len(s["models"]["measured_k3"]["mode_share"]) == 3 and 0 < s["models"]["measured_k3"]["fold_agreement"] <= 1
+    c = pd.read_csv(tmp_path / "b" / "coefficients.csv")
+    w = c[(c["model"] == "one") & (c["k"] == 3)]
+    assert w[w["part"] == "reward"].groupby("term")["mean"].nunique().eq(1).all() and w[w["part"] == "movement"].groupby("term")["mean"].nunique().max() == 3
+
+    new = dict({k: v for k, v in more.items() if k != "reuse_from"}, new_animals=str(files[1]), out_dir=str(tmp_path / "c"))
+    go(new, "--k", "1", "--k", "2", "--k", "3", "--summary")
+    s = json.load(open(tmp_path / "c" / "small_swirl_summary.json"))
+    assert s["n_animals"] == 3 and s["n_animals_fitted"] == 5 and s["n_animals_from_fitted_groups"] == 1
+    assert s["comparisons"]["measured_k1_vs_stay_rate_k1"]["n_groups"] == 3
+    assert set(pd.read_parquet(tmp_path / "c" / "scores.parquet")["group"]) == {"a05", "a06", "a07"}
+    with pytest.raises(ValueError, match="both tables"):
+        ms.load(dict(new, new_animals=str(files[0])))
+    from naturenet.models.irl import mode_profiles as mp
+    mp.run(dict(new, profiles=dict(models=["measured"])))
+    p = pd.read_csv(tmp_path / "c" / "mode_profiles.csv")
+    assert set(p[p["by"] == "animal"]["value"]) == {"a05", "a06", "a07"}
+
+
+def test_tied_parameters_and_matching():
+    sh = (3, 2, 4, (5,), 1)
+    ix = ms.tie_index(sh)
+    p, _ = ms._parts(ix.astype(float), sh)
+    p = {k: np.asarray(v) for k, v in p.items()}
+    assert len(ix) == ms.n_params(sh) and ix.max() + 1 == len(np.unique(ix)) == len(ix) - 2 * 4 - 2 * 5
+    assert (p["w"] == p["w"][0]).all() and (p["c0"] == p["c0"][0]).all() and len(np.unique(p["move"])) == 6 and len(np.unique(p["A"])) == 9
+    a = np.array([0, 0, 1, 2, 2, 1])
+    assert ms.same_mode(a, (a + 1) % 3, 3) == 1.0 and ms.same_mode(a[:3], 1 - a[:3], 2) == 0.0
+    g = {(2, 1): 0.02, (3, 2): 0.0005, (4, 2): 0.01, (5, 4): -0.1}
+    k = ms.choose_k(lambda a, b: dict(gain=g[a, b], ci95=[g[a, b] / 2, 1]), [1, 2, 3, 4, 5])
+    assert k["chosen_k"] == 4 and not k["still_rising"]
+
+
+def test_animals_of_another_table(tmp_path):
+    from naturenet.models.ssf.ring_candidates import animals_in
+    pd.DataFrame(dict(uid=["007", "007", "b"], x=1)).to_csv(tmp_path / "t.csv.gz", index=False)
+    (tmp_path / "m.json").write_text(json.dumps(dict(choices=str(tmp_path / "t.csv.gz"))))
+    assert animals_in([str(tmp_path / "m.json")]) == {"007", "b"} and animals_in(None) == set()
+    with pytest.raises(FileNotFoundError):
+        animals_in([str(tmp_path / "gone.json")])

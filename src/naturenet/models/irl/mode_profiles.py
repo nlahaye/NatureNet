@@ -66,7 +66,8 @@ def hour_effect(z, uid, hour, rng, n=500):
 def run(cfg):
     pc = cfg.get("profiles") or {}
     ch = ms.load(cfg)
-    f = ch.first.reset_index(drop=True)
+    keep = np.ones(ch.n, bool) if ch.new is None else ch.new               # new animals: only those were held out
+    f, uid = ch.first[keep].reset_index(drop=True), ch.uid[keep]
     t0, t1 = pd.DatetimeIndex(f["time_start"]), pd.DatetimeIndex(f["time"])
     from naturenet.models.ssf.social_features import solar_hour
     hour = (solar_hour(f["lon_start"], t0 + (t1 - t0) / 2) // 4).astype(int)
@@ -80,20 +81,21 @@ def run(cfg):
         print(f"WARNING: no window labels: {pc['windows_csv']}")
     rows, out, rng = [], {}, np.random.default_rng(int(cfg.get("seed", 0)))
     for name in pc.get("models") or list(cfg["models"]):
-        for K in [k for k in cfg.get("k", [1, 2]) if k > 1]:
+        for K in [k for k in ms.ks_of(cfg, name, cfg["models"].get(name) or {}) if k > 1]:
             q = held_out_modes(ch, cfg, name, K)
             if q is None:
                 print(f"WARNING: {name} k={K}: fits missing; no profile")
                 continue
+            q = q[keep]
             for b, v in by.items():
                 g = pd.DataFrame(q).groupby(np.asarray(v))
                 for k in range(K):
                     rows += [dict(model=f"{name}_k{K}", mode=k, by=b, value=i, share=m, n_steps=c) for i, m, c in zip(g.size().index, g[k].mean(), g.size())]
             z = q[:, -1]
-            e = dict(mode_share=q.mean(0).tolist(), hour_effect=hour_effect(z, ch.uid, hour, rng))
+            e = dict(mode_share=q.mean(0).tolist(), hour_effect=hour_effect(z, uid, hour, rng))
             if lab is not None and set(lab[np.isfinite(lab)]) == {0.0, 1.0}:
                 h, k = q.argmax(1) == K - 1, np.isfinite(lab)
-                a = pd.DataFrame(dict(u=ch.uid[k], m=h[k], l=lab[k])).groupby("u").mean()
+                a = pd.DataFrame(dict(u=uid[k], m=h[k], l=lab[k])).groupby("u").mean()
                 e["labels"] = dict(balanced_accuracy=float((h[lab == 1].mean() + (~h[lab == 0]).mean()) / 2), n_ranging_steps=int((lab == 1).sum()),
                                    n_ranging_animals=int((a["l"] > 0).sum()), rank_correlation_over_animals=float(a["m"].corr(a["l"], method="spearman")))
             out[f"{name}_k{K}"] = e
