@@ -7,7 +7,8 @@ MBON / NOAA Seascapes (Kavanaugh et al. 2016) on the cmems_env scene grid, one c
     python -m naturenet.environment.seascapes all      -y ...
 
 download  ERDDAP griddap subsets (CLASS, P) of the scene bbox + margin, one netCDF per calendar year, over the scene
-          index dates (+ lookback for the composite that covers the first day). Resumable: complete files are kept.
+          index dates (+ lookback for the composite that covers the first day). Resumable: files that cover the current
+          scene dates are kept, the others are downloaded again.
 regrid    Each composite once onto the scene grid (env_meta_json grid: bbox, res, north-up, pixel centres):
             mode     majority class of the source cells whose centres fall in the target cell (ties -> lower id);
                      invalid if the classified share of the source cells < min_support
@@ -163,6 +164,15 @@ def _ok_nc(path):
         return False
 
 
+def _covers(path, a, b, period):
+    """False when the composites between a and b are not all in the file (the scene dates grew after the download)."""
+    import xarray as xr
+    with xr.open_dataset(path) as ds:
+        t = pd.DatetimeIndex(ds["time"].values)
+    p = pd.Timedelta(days=int(period) + 1)
+    return t.min() <= a + p and t.max() >= b - p
+
+
 def time_axis(conf):
     """(first, last) composite time of the dataset from ERDDAP, or None if the query fails."""
     import requests
@@ -200,9 +210,11 @@ def download(conf, fetch=None, axis="query"):
         a, b = max(start, pd.Timestamp(f"{y}-01-01")), min(end, pd.Timestamp(f"{y}-12-31T23:59:59"))
         path = os.path.join(conf["raw_dir"], f"{conf['dataset_id']}_{conf['tag']}_{y}.nc")
         if os.path.exists(path) and _ok_nc(path) and not conf.get("overwrite"):
-            print("have", path)
-            files.append(path)
-            continue
+            if _covers(path, a, b, conf["period_days"]):
+                print("have", path)
+                files.append(path)
+                continue
+            print("incomplete for the current scenes, downloaded again:", path)
         url = griddap_url(conf, a.strftime("%Y-%m-%dT00:00:00Z"), b.strftime("%Y-%m-%dT23:59:59Z"), bbox)
         print("GET", url)
         got = fetch(url, path, int(conf["timeout_s"]), int(conf["retries"]))
@@ -325,15 +337,20 @@ def regrid(conf):
     grid = scene_grid(conf)
     ds, times, lon, lat, cls, prob = open_composites(conf)
     rg = Regridder(lon, lat, grid, conf["regrid"], conf["min_support"])
-    cache, rows = {}, []
+    cache, rows, redone = {}, [], 0
+    mp_old = os.path.join(conf["out_dir"], f"{conf['tag']}_seascape_scene_map.csv")
+    old = pd.read_csv(mp_old, dtype=str).fillna("") if os.path.exists(mp_old) else None
+    old = {} if old is None else {int(t): (d, c) for t, d, c in zip(old["t"], old["date"], old["composite"])}
     mp = conf.get("min_prob")
     for t, d in scene_dates(conf):
         i = composite_for(times, d, conf["time_stamp"], int(conf["period_days"]))
         path = out_path(conf, t)
         rows.append(dict(t=t, date=d.strftime("%Y-%m-%d"), composite=str(times[i].date()) if i >= 0 else "",
                          path=path))
-        if os.path.exists(path) and not conf.get("overwrite"):
+        stale = int(t) in old and old[int(t)] != (rows[-1]["date"], rows[-1]["composite"])
+        if os.path.exists(path) and not stale and not conf.get("overwrite"):
             continue
+        redone += stale
         if i not in cache:
             if i < 0:
                 cache = {i: np.full(grid.shape, NODATA, np.int16)}
@@ -347,6 +364,8 @@ def regrid(conf):
     pd.DataFrame(rows).to_csv(os.path.join(conf["out_dir"], f"{conf['tag']}_seascape_scene_map.csv"), index=False)
     pd.DataFrame(dict(id=np.arange(1, N_CLASS + 1), name=CLASS_NAMES)).to_csv(
         os.path.join(conf["out_dir"], "seascape_classes.csv"), index=False)
+    if redone:
+        print(f"{redone} rasters written again: their composite changed")
     n_none = sum(r["composite"] == "" for r in rows)
     print(f"{len(rows)} scenes -> {conf['out_dir']} ({n_none} without a covering composite -> all {NODATA})")
     return rows

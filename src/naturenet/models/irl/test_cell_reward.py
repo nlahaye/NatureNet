@@ -43,6 +43,15 @@ def main():
         e[i] = .02
         num = float(m.nll(t + e)[0] - m.nll(t - e)[0]) / .04
         assert abs(num - float(gr[i])) < 2e-3, (i, num, gr[i])
+    q = CellReward(K, M, fs, 2, dict(m.st), .9)                        # no reward: planning changes nothing
+    flat = torch.cat([th[:3], torch.zeros(2)])
+    assert abs(float(q.nll(flat)[0]) - float(CellReward(K, M, fs, 2, dict(m.st), 0.0).nll(flat)[0])) < 1e-4
+    # nearly identical features: the fit still reaches the optimum of the well-behaved problem
+    mix = torch.tensor([[1., 1.], [0., .02]])
+    for gm in (0.0, .9):
+        a = CellReward(K, M, fs, 2, dict(m.st), gm, l2=0).fit()[1]
+        b = CellReward(K, M, lambda i: fs(i) @ mix, 2, dict(m.st), gm, l2=0).fit()[1]
+        assert a["converged"] and b["converged"] and abs(a["nll"] - b["nll"]) < 1e-4, (gm, a, b)
     res = {}
     for gm in (0.0, .5, .9):
         q = CellReward(K, M, fs, 2, dict(m.st), gm)
@@ -52,7 +61,7 @@ def main():
             assert np.abs(x[3:] - th[3:].numpy()).max() < .15, x
         print(f"gamma {gm}: {-rep['nll']:.4f} per step, reward {np.round(x[3:], 2)}")
     assert res[.9] < res[.5] < res[0.0], res
-    print("ok: kernel mass, gradient, reward and planning horizon recovered")
+    print("ok: kernel mass, gradient, reward and planning horizon recovered, correlated features converge")
 
 
 if __name__ == "__main__":
