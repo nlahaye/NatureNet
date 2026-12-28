@@ -118,7 +118,7 @@ def _blocks(df, X, V, layers):
     return out
 
 
-def fit(df, X, V, owner, l2, layers=True, max_outer=40, max_newton=30, tol=1e-3):
+def fit(df, X, V, owner, l2, layers=True, max_outer=400, max_newton=30, tol=1e-3):
     B = _blocks(df, X, V, layers)
     p, q = X.shape[1], V.shape[1]
     names = list(dict.fromkeys(owner))
@@ -178,7 +178,8 @@ def fit(df, X, V, owner, l2, layers=True, max_outer=40, max_newton=30, tol=1e-3)
     ok = settled = not layers
     if not layers:
         beta, z, S, parts, ok = newton(beta, z)
-    for _ in range(max_outer if layers else 0):
+    power, last = np.ones_like(tau2), np.zeros_like(tau2)
+    for it in range(max_outer if layers else 0):
         beta, z, S, parts, ok = newton(beta, z)
         ss, free = np.zeros_like(tau2), np.zeros_like(tau2)
         for b, zi, (C, *_r) in zip(B, z, parts):
@@ -188,11 +189,17 @@ def fit(df, X, V, owner, l2, layers=True, max_outer=40, max_newton=30, tol=1e-3)
                 np.add.at(ss[k], own, zi[sl] ** 2)
                 np.add.at(free[k], own, 1 - var[sl] / tau2[k][own])
         new = np.clip(ss / np.maximum(free, 1e-9), FLOOR, 25.0)
-        move = np.abs(np.log(new / tau2))[np.maximum(new, tau2) > 1e-4]
+        step = np.log(new / tau2)
+        move = np.abs(step)[np.maximum(new, tau2) > 1e-4]
         if not len(move) or move.max() < 0.05:
             settled = True
             break
-        tau2 = new
+        if it >= 40:                                              # slow cases: longer steps while a spread keeps moving
+            power = np.where(step * last > 0, np.minimum(power * 1.3, 4.0), np.maximum(power * 0.5, 0.125))  # one way,
+            new = np.clip(tau2 * np.exp(power * step), FLOOR, 25.0)                       # shorter ones when it swings
+            if it % 20 == 0:
+                print(f"round {it}: largest change {move.max():.2f}, spreads {np.sqrt(tau2).round(3).tolist()}", flush=True)
+        tau2, last = new, step
     if not ok or not settled:
         print(f"WARNING: fit not converged (coefficients {'ok' if ok else 'no'}, variances {'ok' if settled else 'no'})")
     r = dict(beta=beta, se=np.sqrt(np.clip(np.diag(np.linalg.pinv(S)), 0, None)), names=names, own=own,
