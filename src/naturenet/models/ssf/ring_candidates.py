@@ -23,6 +23,7 @@ Config::
     n_per_bin: 4
     subset: {n_animals: 24, min_steps: 200, n_blocks: 4, block_steps: 100}
     environment: {scene_index_csv: ..., env_meta_json: ..., mode: past_only, max_age_days: 32, states: {template: ..., scale: 1000}}
+    exclude_animals_of: [<manifest>]      # optional: leave out every animal used in these choice tables
     out_dir: ...
 """
 from __future__ import annotations
@@ -169,6 +170,16 @@ def build(tr, grid, edges_km, max_dt_h, n_per_bin=4, subset=None, seed=0):
     return tab, info
 
 
+def animals_in(manifests):
+    """Names of the animals in these choice tables. A missing table is an error: its animals would come back in unnoticed."""
+    out = set()
+    for p in manifests or []:
+        c = read_manifest(p)["choices"]
+        t = pd.read_parquet(c, columns=["uid"]) if str(c).endswith(".parquet") else pd.read_csv(c, usecols=["uid"], dtype=str)
+        out |= set(t["uid"].astype(str))
+    return out
+
+
 def run(cfg, force=False):
     tm = read_manifest_or_warn(cfg.get("manifest"), "ring candidates")
     if tm is None:
@@ -192,11 +203,15 @@ def run(cfg, force=False):
     tr = pd.read_csv(cfg["movement_csv"], parse_dates=["timestamp"], dtype={"uid": str, "group_id": str})
     if cfg.get("uids"):
         tr = tr[tr["uid"].isin([str(u) for u in cfg["uids"]])]
+    used = animals_in(cfg.get("exclude_animals_of"))
+    tr = tr[~tr["uid"].isin(used)]
     tab, info = build(tr, grid, cfg["ring_edges_km"], float(cfg["max_dt_h"]), int(cfg.get("n_per_bin", 4)), cfg.get("subset"),
                       int(cfg.get("seed", 0)))
     if tab.empty or "stratum_id" not in tab:
         print("WARNING: no usable steps; nothing written")
         return None
+    if used:
+        info["n_animals_excluded"] = len(used)
     if env.get("states"):
         tab["state"] = sample_states(tab, grid, tab["time"], env["states"])
         info["share_with_state"] = float(tab["state"].notna().mean())

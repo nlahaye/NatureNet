@@ -99,10 +99,14 @@ def simulate(case, o, rng):
         rewards, rings = [1.0 * lay["forest"] - 0.5 * lay["hill"], -0.9 * lay["forest"] + 0.7 * lay["hill"]], [base - 1.2, base + 1.2]
     elif case == "planning":
         rewards, rings = [0.6 * measured], [base]
+    elif case == "one_reward":                     # two ways of moving, one habitat reward (mode_count_known)
+        rewards, rings = [measured, measured], [base - 2.0, base + 2.0]
+    elif case == "three":
+        rewards, rings = [1.2 * lay["forest"], -1.2 * lay["forest"], 1.2 * lay["hill"]], [base - 1.8, base + 0.2, base + np.linspace(0, 4, len(base))]
     else:
         rewards, rings = [measured], [base]
     walk = [Walker(geo, grid, g, r, float(o["discount"]) if case == "planning" else 0.0) for g, r in zip(rings, rewards)]
-    P = np.array([[0.93, 0.07], [0.12, 0.88]]) if len(walk) == 2 else np.ones((1, 1))
+    P = np.array([[0.93, 0.07], [0.12, 0.88]]) if len(walk) == 2 else 0.88 * np.eye(3) + 0.04 if len(walk) == 3 else np.ones((1, 1))
     tr, modes = [], []
     lo = n // 4
     for a in range(int(o["n_animals"])):

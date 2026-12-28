@@ -42,6 +42,17 @@ Config::
 A model may also have ``move: [..., clock]`` (solar time of day and moonlight, columns of ``ssf.social_features``), its own
 ``switching``, ``slow_days: 10`` (the mode may change only at the borders of 10-day windows and carries over gaps, for lasting
 behaviour such as resident / ranging instead of rest / travel) and ``order_by: <reward column>`` (mode 0 = lowest weight).
+
+More modes, and what they are for (plan 16)::
+
+    measured_shared: {<as measured>, share_reward: measured}   # K modes that move differently but share ONE habitat reward;
+                                          # its one-mode fit is that of the model named here. measured against measured_shared
+                                          # at the same K = do the modes want different habitat?
+    grow: true                            # K > 2: one more start, the K - 1 fit with its most used mode split in two
+    max_iter_more: 600                    # iterations for K > 2
+    reuse_from: <fits folder>             # finished fits with the same settings are copied instead of refitted
+    k_of: {stay_rate: [1]}                # models with their own list instead of ``k``
+    new_animals: <manifest>               # a second table with other animals: fit on all of ``manifest``, score only these
 """
 from __future__ import annotations
 
@@ -49,6 +60,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -113,7 +125,7 @@ class Choices:
         seq = self.first["seq_id"].to_numpy()
         gap = np.diff(self.sid, prepend=-9) != 1
         self.start = np.r_[True, seq[1:] != seq[:-1]] | gap
-        self.fold = self.uid
+        self.fold, self.new = self.uid, None
         self.move, self.move_names = self._movement()
 
     def _movement(self):
@@ -300,15 +312,28 @@ def _value_grad():
     return _VG
 
 
-def minimise(theta0, d, sh, l2, max_iter):
+def tie_index(sh):
+    """Position of every parameter in the vector of free ones when all modes share the reward (measured and class terms)."""
+    K, P, F, nc, _ = sh
+    ix, i, free = np.arange(n_params(sh)), K * P, K * P
+    for n in (F, *nc):
+        ix[i:i + K * n] = np.tile(np.arange(free, free + n), K)
+        i, free = i + K * n, free + n
+    ix[i:] = np.arange(free, free + len(ix) - i)
+    return ix
+
+
+def minimise(theta0, d, sh, l2, max_iter, tied=None):
     from scipy.optimize import minimize
     f = _value_grad()["f"]
+    ix = np.arange(len(theta0)) if tied is None else tied
 
     def vg(x):
-        v, g = f(x, d, sh, float(l2))
-        return float(v), np.asarray(g, float)
-    r = minimize(vg, theta0, jac=True, method="L-BFGS-B", options=dict(maxiter=int(max_iter), maxcor=20, ftol=1e-8, gtol=1e-3))
-    return r.x, float(r.fun)
+        v, g = f(x[ix], d, sh, float(l2))
+        return float(v), np.bincount(ix, np.asarray(g, float))
+    x0 = np.bincount(ix, theta0) / np.bincount(ix)
+    r = minimize(vg, x0, jac=True, method="L-BFGS-B", options=dict(maxiter=int(max_iter), maxcor=20, ftol=1e-8, gtol=1e-3))
+    return r.x[ix], float(r.fun)
 
 
 class Problem:
@@ -332,10 +357,14 @@ class Problem:
             self.d.update(start=jnp.asarray(st), hold=jnp.asarray(hold))
         self.move_names = sum((ch.move_names[t] for t in spec["move"]), [])
         self.has_reward = bool(self.cols or cn)
+        self.tied = tie_index(self.sh) if spec.get("share_reward") and K > 1 else None
 
     def fit(self, train, l2, theta0, max_iter):
         d = dict(self.d, weight=np.asarray(train, float))
-        return minimise(theta0, d, self.sh, l2, max_iter)
+        if self.tied is None:
+            return minimise(theta0, d, self.sh, l2, max_iter)
+        # one reward for all modes: its K copies move together and are penalised once
+        return minimise(theta0, d, self.sh, l2 / self.K, max_iter, self.tied)
 
     def score(self, theta):
         """(n,) log p(bin), log p(bin, cell), and (n, K) mode probabilities (each step from the past and that step)."""
@@ -361,6 +390,23 @@ class Problem:
             out.append(x.ravel())
         return np.concatenate(out + [np.zeros(K), (3.0 * np.eye(K)).ravel(), np.zeros(K * U)])
 
+    def start_from_fewer(self, theta, used, seed):
+        """K modes from a K - 1 fit: the most used mode is split into one that stays more and one that stays less."""
+        rng = np.random.default_rng(seed)
+        p, _ = _parts(np.asarray(theta), (self.K - 1,) + self.sh[1:])
+        j = int(np.argmax(used))
+        o = np.r_[np.arange(self.K - 1), j]
+        q = {a: b[o].copy() for a, b in p.items()}
+        q["A"] = q["A"][:, o]
+        q["A"][[j, -1], [-1, j]] -= 2.0
+        nr = self.ch.R
+        for i, s in ((j, -0.5), (self.K - 1, 0.5)):
+            q["move"][i, :nr] += s
+            for a in q:
+                if a == "w" or (a[0] == "c" and a[1:].isdigit()):
+                    q[a][i] = q[a][i] * (1 + rng.normal(0, 0.3, q[a][i].shape)) + rng.normal(0, 0.05, q[a][i].shape)
+        return np.concatenate([q[a].ravel() for a in p])
+
     def order(self, theta, train):
         """Sort the modes by how often they stay (first = most), or by the weight of ``order_by`` (first = lowest)."""
         if self.K == 1:
@@ -380,12 +426,14 @@ class Problem:
 
 
 def folds_of(ch, cfg):
+    if ch.new is not None:                                                # other animals: one fit on all the first ones
+        return [ch.new]
     fs = group_folds(pd.Series(ch.fold), int(cfg.get("n_folds", 5)), int(cfg.get("seed", 0)))
     return [np.isin(ch.fold, list(f)) for f in fs]
 
 
-def fit_fold(ch, spec, cfg, test, K, one=None):
-    """Fit on the steps outside ``test``. ``one`` = the k = 1 result of the same fold (needed for K > 1)."""
+def fit_fold(ch, spec, cfg, test, K, one=None, fewer=None):
+    """Fit on the steps outside ``test``. ``one`` = the k = 1 result of the same fold (needed for K > 1), ``fewer`` = that of K - 1."""
     train = ~test
     grid = [float(x) for x in cfg.get("l2_grid", [1, 10, 100])]
     it = int(cfg.get("max_iter", 300))
@@ -403,9 +451,13 @@ def fit_fold(ch, spec, cfg, test, K, one=None):
         th, obj = pr.fit(train, l2, np.zeros(n_params(pr.sh)), it)
         res = dict(l2=l2, inner=inner)
     else:
-        l2, best = float(one["l2"]), (None, np.inf)
-        for s in range(int(cfg.get("n_starts", 3))):
-            c = pr.fit(train, l2, pr.start_from_one(one["theta"], 100 * int(cfg.get("seed", 0)) + s), it)
+        l2, best, seed = float(one["l2"]), (None, np.inf), 100 * int(cfg.get("seed", 0))
+        it = int(cfg.get("max_iter_more", it)) if K > 2 else it
+        starts = [pr.start_from_one(one["theta"], seed + s) for s in range(int(cfg.get("n_starts", 3)))]
+        if fewer is not None:
+            starts.append(pr.start_from_fewer(fewer["theta"], fewer["modes"][train].mean(0), seed + 50))
+        for x in starts:
+            c = pr.fit(train, l2, x, it)
             best = c if c[1] < best[1] else best
         th, obj = pr.order(best[0], train), best[1]
         res = dict(l2=l2)
@@ -455,10 +507,28 @@ def published_fold(ch, cfg, test, K):
 # Runs
 # ---------------------------------------------------------------------------------------------------------------------------
 
+def add_animals(tab, manifest, edges_km):
+    """The table with those of a second one below it, and the names of the added animals."""
+    man = json.load(open(manifest))
+    if list(man["ring_candidates"]["ring_edges_km"]) != list(edges_km):
+        raise ValueError(f"{manifest} has other distance rings than the first table")
+    x = read_table(man["choices"])
+    uids = set(x["uid"].astype(str))
+    both = uids & set(tab["uid"].astype(str))
+    if both:
+        raise ValueError(f"{len(both)} animals are in both tables, e.g. {sorted(both)[:3]}; they would not be new")
+    for c in ("stratum_id", "seq_id"):
+        x[c] += int(tab[c].max()) + 2                                     # a free number in between: no run crosses the border
+    return pd.concat([tab, x], ignore_index=True), uids
+
+
 def load(cfg):
     man = json.load(open(cfg["manifest"]))
-    tab = join_tables(read_table(cfg.get("choices") or man["choices"]), cfg.get("join"))
-    rc = man["ring_candidates"]
+    tab = read_table(cfg.get("choices") or man["choices"])
+    rc, uids = man["ring_candidates"], None
+    if cfg.get("new_animals"):
+        tab, uids = add_animals(tab, cfg["new_animals"], rc["ring_edges_km"])
+    tab = join_tables(tab, cfg.get("join"))
     req = cfg.get("require") or []
     lost = [c for c in req if c not in tab]
     if lost:
@@ -466,6 +536,9 @@ def load(cfg):
     ch = Choices(tab, rc["ring_edges_km"], [c for c in req if c in tab])
     if cfg.get("fold_by"):
         ch.fold = ch.first[cfg["fold_by"]].astype(str).to_numpy()
+    if uids is not None:
+        ch.new = np.isin(ch.uid, sorted(uids))
+        print(f"fitted on {len(set(ch.uid[~ch.new]))} animals, scored on {len(set(ch.uid[ch.new]))} others")
     print(f"{ch.n} steps of {len(set(ch.uid))} animals, {ch.B} bins; {ch.n_lost} of {ch.n_all} steps left out (not on mapped cells)")
     return ch
 
@@ -485,7 +558,9 @@ def _key(ch, spec, cfg, extra):
     g = {k: (cfg.get("groups") or {}).get(k) for k in spec.get("reward") or []}
     x = ch.first[["stratum_id", "cell"]].to_numpy().sum(0).tolist()
     s = json.dumps([spec, g, extra, x, ch.n, cfg.get("switching"), cfg.get("n_folds"), cfg.get("seed"), cfg.get("l2_grid"), cfg.get("n_starts"),
-                    cfg.get("max_iter"), sorted(cfg.get("require") or [])] + ([cfg["fold_by"]] if cfg.get("fold_by") else []), sort_keys=True, default=str)
+                    cfg.get("max_iter"), sorted(cfg.get("require") or [])] + ([cfg["fold_by"]] if cfg.get("fold_by") else [])
+                   + ([bool(cfg.get("grow")), cfg.get("max_iter_more")] if extra > 2 and (cfg.get("grow") or cfg.get("max_iter_more")) else [])
+                   + (["new_animals"] if cfg.get("new_animals") else []), sort_keys=True, default=str)
     return hashlib.sha1(s.encode()).hexdigest()[:16]
 
 
@@ -496,7 +571,23 @@ def _read(p, key):
         return {k: z[k] for k in z.files} if str(z["key"]) == key else None
 
 
-def fit_all(cfg, K, force=False, ch=None, published=False):
+def ks_of(cfg, name, spec, ks=None):
+    """Numbers of modes of one model: ``k``, or its own list in ``k_of``. One mode with a shared reward is the plain model."""
+    ks = (cfg.get("k_of") or {}).get(name) or ks or cfg.get("k", [1, 2])
+    return [k for k in ks if k > 1 or not spec.get("share_reward")]
+
+
+def one_mode_name(cfg, name, spec):
+    """(name, spec) of the model whose one-mode fit starts this one: itself, or the one it shares the reward design with."""
+    b = spec.get("share_reward")
+    if not b:
+        return name, spec
+    if b not in cfg["models"] or {k: v for k, v in spec.items() if k != "share_reward"} != cfg["models"][b]:
+        raise ValueError(f"model {name}: share_reward must name a model with the same terms")
+    return b, cfg["models"][b]
+
+
+def fit_all(cfg, K, force=False, ch=None, published=False, only=()):
     ch = ch or load(cfg)
     od = os.path.join(cfg["out_dir"], "fits")
     os.makedirs(od, exist_ok=True)
@@ -504,22 +595,37 @@ def fit_all(cfg, K, force=False, ch=None, published=False):
     if published and models["published_swirl"].get("classes", "state") not in ch.tab:
         print("WARNING: no class column; class-state SWIRL skipped")
         return
+    if set(only) - set(models):
+        print(f"WARNING: no such model: {sorted(set(only) - set(models))}")
     for name, spec in models.items():
+        if (only and name not in only) or (not published and K not in ks_of(cfg, name, spec, [K])):
+            continue
         for f, test in enumerate(folds_of(ch, cfg)):
             p = os.path.join(od, f"{name}_k{K}_f{f}.npz")
             key = _key(ch, spec, cfg, K)
             if not force and _read(p, key) is not None:
                 continue
+            old = os.path.join(cfg.get("reuse_from") or "", os.path.basename(p))
+            if not force and cfg.get("reuse_from") and _read(old, key) is not None:
+                shutil.copyfile(old, p + ".tmp")
+                os.replace(p + ".tmp", p)
+                print(f"{name} k={K} fold {f}: copied from {old}")
+                continue
             if published:
                 r = published_fold(ch, cfg, test, K)
             else:
-                one = None
+                one = fewer = None
                 if K > 1:
-                    one = _read(os.path.join(od, f"{name}_k1_f{f}.npz"), _key(ch, spec, cfg, 1))
+                    n1, s1 = one_mode_name(cfg, name, spec)
+                    one = _read(os.path.join(od, f"{n1}_k1_f{f}.npz"), _key(ch, s1, cfg, 1))
                     if one is None:
                         print(f"WARNING: {name}, fold {f}: no k = 1 fit; fitting it now")
-                        one = fit_fold(ch, spec, cfg, test, 1)
-                r = fit_fold(ch, spec, cfg, test, K, one)
+                        one = fit_fold(ch, s1, cfg, test, 1)
+                if K > 2 and cfg.get("grow"):
+                    fewer = _read(os.path.join(od, f"{name}_k{K - 1}_f{f}.npz"), _key(ch, spec, cfg, K - 1))
+                    if fewer is None:
+                        print(f"WARNING: {name}, fold {f}: no k = {K - 1} fit to start from")
+                r = fit_fold(ch, spec, cfg, test, K, one, fewer)
             np.savez_compressed(p + ".tmp.npz", key=key, stratum_id=ch.sid, uid=ch.uid.astype(str), test=test,
                                 **{k: np.asarray(v) for k, v in r.items() if k not in ("problem", "test", "inner", "stratum_id")})
             os.replace(p + ".tmp.npz", p)
@@ -529,11 +635,13 @@ def fit_all(cfg, K, force=False, ch=None, published=False):
 def collect_scores(ch, cfg):
     """Long table of held-out scores and, per model, the filtered modes of every fold's fit on all steps."""
     od, folds = os.path.join(cfg["out_dir"], "fits"), folds_of(ch, cfg)
-    specs = {**{m: (s, K) for m, s in usable_models(ch, cfg).items() for K in (0,)}, "published_swirl": (dict(cfg.get("published") or {}), 0)}
+    specs = {m: (s, 0) for m, s in usable_models(ch, cfg).items()}
+    if cfg.get("published"):
+        specs["published_swirl"] = (dict(cfg["published"]), 0)
     rows, modes, l2 = [], {}, {}
     chance = -np.log1p(ch.rival.sum(1))
     for name, (spec, _) in specs.items():
-        for K in cfg.get("k", [1, 2]):
+        for K in ks_of(cfg, name, spec) if name != "published_swirl" else cfg.get("k", [1, 2]):
             rs = [_read(os.path.join(od, f"{name}_k{K}_f{f}.npz"), _key(ch, spec, cfg, K)) for f in range(len(folds))]
             if any(r is None for r in rs):
                 print(f"WARNING: {name} k={K}: {sum(r is None for r in rs)} of {len(folds)} folds missing; left out of the summary")
@@ -542,9 +650,33 @@ def collect_scores(ch, cfg):
             for r, test in zip(rs, folds):
                 b[test] = r["logp_bin"][test]
                 t[test] = r["logp_total"][test] if "logp_total" in r else (r["logp_bin"] + chance)[test]
-            rows.append(pd.DataFrame(dict(stratum_id=ch.sid, group=ch.fold, model=f"{name}_k{K}", bin=b, total=t, cell=t - b)))
+            d = pd.DataFrame(dict(stratum_id=ch.sid, group=ch.fold, model=f"{name}_k{K}", bin=b, total=t, cell=t - b))
+            rows.append(d if ch.new is None else d[ch.new])
             modes[f"{name}_k{K}"], l2[f"{name}_k{K}"] = [r["modes"] for r in rs], [float(r["l2"]) for r in rs]
     return (pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()), modes, l2
+
+
+def same_mode(a, b, K):
+    """Share of steps two fits put in the same mode; with more than two modes the numbering is matched first."""
+    if K <= 2:
+        return float((a == b).mean())
+    from scipy.optimize import linear_sum_assignment
+    c = np.zeros((K, K))
+    np.add.at(c, (a, b), 1)
+    i, j = linear_sum_assignment(-c)
+    return float(c[i, j].sum() / len(a))
+
+
+def choose_k(gain, ks):
+    """Go through K from low to high; a larger K replaces the chosen one only when it passes the keep rule against it."""
+    ks = sorted(ks)
+    best, steps = ks[0], {}
+    for K in ks[1:]:
+        g = gain(K, best)
+        ok = bool(g["ci95"][0] > 0 and g["gain"] >= MIN_GAIN)
+        steps[f"{K}_vs_{best}"] = dict(gain_total=g["gain"], ci95_total=g["ci95"], passes=ok)
+        best = K if ok else best
+    return dict(chosen_k=best, highest_k_tried=ks[-1], still_rising=bool(best == ks[-1]), steps=steps)
 
 
 def summarise(cfg, ch=None):
@@ -559,7 +691,7 @@ def summarise(cfg, ch=None):
 
     def gain(a, b, part):
         return grouped_bootstrap_gain(sc.rename(columns={part: "logp"}), a, b, int(bt.get("n", 1000)), int(bt.get("seed", 0)))
-    models = {}
+    models, ok = {}, np.ones(ch.n, bool) if ch.new is None else ch.new
     for m in have:
         x = sc[sc["model"] == m]
         name, K = m.rsplit("_k", 1)
@@ -570,11 +702,13 @@ def summarise(cfg, ch=None):
             own = np.zeros(ch.n, int)
             for f, t in enumerate(folds):
                 own[t] = hard[f][t]
-            cont = ~ch.start[1:]
-            e.update(mode_share=[float((own == k).mean()) for k in range(int(K))],
-                     mode_stay=[float((ch.bin[own == k] == 0).mean()) if (own == k).any() else np.nan for k in range(int(K))],
+            cont = ~ch.start[1:] & ok[1:]
+            e.update(mode_share=[float((own[ok] == k).mean()) for k in range(int(K))],
+                     mode_stay=[float((ch.bin[ok & (own == k)] == 0).mean()) if (ok & (own == k)).any() else np.nan for k in range(int(K))],
                      mode_change_rate=float((own[1:] != own[:-1])[cont].mean()) if cont.any() else np.nan,
-                     fold_agreement=float(np.mean([(hard[a] == hard[b]).mean() for a in range(len(q)) for b in range(a)])))
+                     fold_agreement=float(np.mean([same_mode(hard[a], hard[b], int(K)) for a in range(len(q)) for b in range(a)]))
+                     if len(q) > 1 else np.nan)
+            e["smallest_mode_share"] = min(e["mode_share"])
         models[m] = e
     comp = {}
 
@@ -592,12 +726,19 @@ def summarise(cfg, ch=None):
         add(m, "movement_k1")
         if int(K) > 1:
             add(m, f"{name}_k1")
+            add(m, f"{name}_k{int(K) - 1}")
     for a, b in cfg.get("comparisons") or []:
         for K in cfg.get("k", [1, 2]):
             add(f"{a}_k{K}", f"{b}_k{K}")
     s = dict(n_steps=ch.n, n_steps_left_out=ch.n_lost, n_animals=len(set(ch.uid)), n_bins=ch.B, stay_share=float((ch.bin == 0).mean()),
              rule=f"passes = interval above 0 and gain of at least {MIN_GAIN} per step (total score; bin score for class-state SWIRL)",
              models=models, comparisons=comp)
+    ks = {n: [int(m.rsplit("_k", 1)[1]) for m in have if m.rsplit("_k", 1)[0] == n] for n in dict.fromkeys(m.rsplit("_k", 1)[0] for m in have)}
+    s["choice_of_k"] = {n: choose_k(lambda a, b, n=n: gain(f"{n}_k{a}", f"{n}_k{b}", "total"), v) for n, v in ks.items() if len(v) > 1}
+    if ch.new is not None:
+        g = ch.first["group_id"].astype(str).to_numpy() if "group_id" in ch.first else np.full(ch.n, "")
+        s.update(n_steps=int(ok.sum()), n_animals=len(set(ch.uid[ok])), stay_share=float((ch.bin[ok] == 0).mean()), n_animals_fitted=len(set(ch.uid[~ok])),
+                 n_animals_from_fitted_groups=len(set(ch.uid[ok & np.isin(g, np.unique(g[~ok]))])) if "group_id" in ch.first else None)
     od = cfg["out_dir"]
     sc.to_parquet(os.path.join(od, "scores.parquet"), index=False)
     s["coefficients"] = coefficients(ch, cfg, od)
@@ -615,7 +756,7 @@ def coefficients(ch, cfg, od):
         mv = sum((ch.move_names[t] for t in spec["move"]), [])
         _, vals = ch.class_array(spec.get("classes"))
         sw = [c for c in spec.get("switching", cfg.get("switching")) or [] if c in ch.tab] + ([] if spec.get("slow_days") else ["prev_stay"])
-        for K in cfg.get("k", [1, 2]):
+        for K in ks_of(cfg, name, spec):
             rs = [_read(os.path.join(od, "fits", f"{name}_k{K}_f{f}.npz"), _key(ch, spec, cfg, K)) for f in range(len(folds))]
             if any(r is None for r in rs):
                 continue
@@ -633,6 +774,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("-y", "--yaml", required=True)
     ap.add_argument("--k", type=int, action="append", default=[])
+    ap.add_argument("--model", action="append", default=[], help="fit only these models (default: all)")
     ap.add_argument("--published", action="store_true")
     ap.add_argument("--summary", action="store_true")
     ap.add_argument("--force", action="store_true")
@@ -646,7 +788,7 @@ def main(argv=None):
         for K in (cfg.get("published") or {}).get("k", [1, 2]):
             fit_all(cfg, K, a.force, ch, published=True)
     for K in a.k:
-        fit_all(cfg, K, a.force, ch)
+        fit_all(cfg, K, a.force, ch, only=a.model)
     if a.summary and summarise(cfg, ch) is None:
         raise SystemExit(1)
 
