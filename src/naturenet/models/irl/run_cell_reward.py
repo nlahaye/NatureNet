@@ -227,7 +227,7 @@ class Data:
         if spec.get("homing", True):
             c = torch.as_tensor(((cx[TRIP].to_numpy() - st["c_mean"]) / st["c_sd"]), dtype=torch.float32, device=self.dev)
             c = torch.cat([torch.ones(len(c), 1, device=self.dev), c], 1)
-            u = torch.as_tensor(self.uidx.loc[cx["uid"]].to_numpy(), device=self.dev)
+            u = torch.as_tensor(np.array(self.uidx.loc[cx["uid"]]), device=self.dev)
             parts.append(lambda i: self.home[u[i]][:, :, None] * c[i][:, None, :])
             names += ["d_home"] + [f"d_home__x__{t}" for t in TRIP]
         if spec.get("static", True):

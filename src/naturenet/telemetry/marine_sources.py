@@ -31,9 +31,10 @@ NES_GROUP_COLUMNS = {
     "CURATED_LOCATIONS": dict(DATE="timestamp", LAT="latitude", LON="longitude", LOC_CLASS="lc_raw",
                               SEMI_MAJ_AXIS="semi_major_src", SEMI_MIN_AXIS="semi_minor_src",
                               ELLIPSE_ORIENTATION="err_orient_src"),
-    "RAW_ARGOS": dict(DATE="timestamp", LAT="latitude", LON="longitude", CLASS="lc_raw", SEMIMAJOR="semi_major_src",
+    "RAW_ARGOS": dict(DATE="timestamp", LAT="latitude", LON="longitude", LAT1="latitude", LON1="longitude",
+                      CLASS="lc_raw", SEMIMAJOR="semi_major_src",
                       SEMIMINOR="semi_minor_src", EOR="err_orient_src", PTT="ptt"),
-    "RAW_GPS": dict(DATE="timestamp", LAT="latitude", LON="longitude", NUM_SATELLITES="n_satellites"),
+    "RAW_GPS": dict(DATE="timestamp", TIME="_time", LAT="latitude", LON="longitude", NUM_SATELLITES="n_satellites"),
     "TRACK": dict(DATE="timestamp", LAT="latitude", LON="longitude", X_SE="x_se_km", Y_SE="y_se_km", U="u", V="v",
                   S="s"),
 }
@@ -86,6 +87,15 @@ def decode_time(values, units=None):
     raise ValueError(f"cannot decode times (median {med}); set source.time_units")
 
 
+def time_of_day(values):
+    """'HH:MM:SS', date-time strings or day fractions -> timedelta since midnight."""
+    v = np.asarray(values)
+    if v.dtype.kind in "OUS":
+        t = pd.Series(v).astype(str).str.extract(r"(\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?").astype(float).fillna({2: 0.0})
+        return pd.to_timedelta(t[0] * 3600 + t[1] * 60 + t[2], unit="s")
+    return pd.Series(pd.to_timedelta(np.mod(v.astype(float), 1.0) * 86400.0, unit="s"))
+
+
 def toppid_from_path(path):
     m = TOPPID_RE.search(os.path.basename(path))
     return m.group(1) if m else os.path.splitext(os.path.basename(path))[0]
@@ -107,10 +117,16 @@ def read_nes_netcdf(path, group="CURATED_LOCATIONS", columns=None, time_units=No
                     units = getattr(g.variables[src], "units", None)
         attrs = {k: ds.getncattr(k) for k in ds.ncattrs()}
     n = max((len(v) for v in cols.values()), default=0)
-    if "timestamp" not in cols or n == 0:
+    if group == "RAW_GPS" and "latitude" in cols:      # DATE has the length of RAW_ARGOS there, the rest its own
+        n = len(cols["latitude"])
+    if "timestamp" not in cols or n == 0 or len(cols["timestamp"]) == 0:
         raise ValueError(f"{path}:{group}: no DATE variable / empty group")
-    df = pd.DataFrame({k: v[:n] for k, v in cols.items()})
+    df = pd.DataFrame({k: pd.Series(v[:n]) for k, v in cols.items()})
     df["timestamp"] = decode_time(df["timestamp"].to_numpy(), time_units or units).to_numpy()
+    if "_time" in df:                                   # RAW_GPS: DATE is the day, TIME the time of day
+        if (df["timestamp"].dropna() == df["timestamp"].dropna().dt.normalize()).all():
+            df["timestamp"] += time_of_day(df["_time"].to_numpy())
+        df = df.drop(columns="_time")
     df["uid"] = str(attrs.get("TOPPID", toppid_from_path(path)))
     if group == "RAW_GPS":
         df["sensor_type"] = "gps"
