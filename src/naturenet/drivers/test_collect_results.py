@@ -32,3 +32,12 @@ def test_collect_tables_missing_and_explode(tmp_path):
     md = (od / "RESULTS.md").read_text()
     assert "_missing" in md and "| 2 | 0.8 |" in md and "| 4 |" not in md
     assert os.path.exists(od / "collect_meta.json")
+
+
+def test_explode_a_list_of_records(tmp_path):
+    (tmp_path / "s.json").write_text(json.dumps(dict(created="now", cycles=[dict(cycle="24h", hit=0.9), dict(cycle="12h", hit=0.5)])))
+    collect(dict(out_dir=str(tmp_path / "r"), vars={}, sections=[
+        dict(name="cycles", kind="json", paths=[str(tmp_path / "s.json")], explode="cycles")]))
+    import pandas as pd
+    t = pd.read_csv(tmp_path / "r" / "tables" / "cycles.csv")
+    assert list(t["cycle"]) == ["24h", "12h"] and list(t["hit"]) == [0.9, 0.5] and "created" not in t

@@ -18,7 +18,7 @@ YAML::
         kind: json                                   # json: one row per file (nested keys flattened a.b.c)
         paths: ["{R}/audit/*/audit_summary.json"]    # globs (** recurses)
         fields: "audit/(?P<dataset>[^/]+)/"          # regex on the path; named groups become columns
-        explode: models                              # json: one row per key of this dict (key -> column `item`)
+        explode: models                              # json: one row per key of this dict (key -> column `item`) or per record of this list
         show: [dataset, n_animals, ...]              # columns in the Markdown table (default: first 10)
         where: "split == 'test'"                     # pandas query applied to the Markdown table only
         max_rows: 40
@@ -106,7 +106,9 @@ def collect_section(sec, vs):
                 with open(f) as fh:
                     d = json.load(fh)
                 ex = sec.get("explode")
-                if ex and isinstance(d.get(ex), dict):
+                if ex and isinstance(d.get(ex), list) and all(isinstance(v, dict) for v in d[ex]):
+                    rows += [dict(meta, **_flatten(v)) for v in d[ex]]         # a list of records: one row each
+                elif ex and isinstance(d.get(ex), dict):
                     top = {k: v for k, v in d.items() if k != ex and not isinstance(v, (dict, list))}
                     for item, v in d[ex].items():
                         rows.append(dict(meta, item=item, **top, **_flatten(v if isinstance(v, dict) else
