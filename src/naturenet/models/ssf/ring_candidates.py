@@ -190,6 +190,8 @@ def run(cfg, force=False):
     grid = SceneStack(env["scene_index_csv"], env["env_meta_json"], mode=env.get("mode", "past_only"),
                       max_age_days=env.get("max_age_days"), cache_size=2)
     tr = pd.read_csv(cfg["movement_csv"], parse_dates=["timestamp"], dtype={"uid": str, "group_id": str})
+    if cfg.get("uids"):
+        tr = tr[tr["uid"].isin([str(u) for u in cfg["uids"]])]
     tab, info = build(tr, grid, cfg["ring_edges_km"], float(cfg["max_dt_h"]), int(cfg.get("n_per_bin", 4)), cfg.get("subset"),
                       int(cfg.get("seed", 0)))
     if tab.empty or "stratum_id" not in tab:
