@@ -35,8 +35,13 @@ Config::
       classes:   {move: [ring, persistence, time], classes: [state]}
     switching: [dark, season_sin, season_cos, elevation]          # what the mode change may depend on
     n_folds: 5, seed: 0, l2_grid: [1, 10, 100], n_starts: 3, max_iter: 300
+    fold_by: block                        # column with the units left out and resampled; default: whole animals
     published: {classes: state, k: [1, 2], em_iters: 15}
     out_dir: ...
+
+A model may also have ``move: [..., clock]`` (solar time of day and moonlight, columns of ``ssf.social_features``), its own
+``switching``, ``slow_days: 10`` (the mode may change only at the borders of 10-day windows and carries over gaps, for lasting
+behaviour such as resident / ranging instead of rest / travel) and ``order_by: <reward column>`` (mode 0 = lowest weight).
 """
 from __future__ import annotations
 
@@ -108,6 +113,7 @@ class Choices:
         seq = self.first["seq_id"].to_numpy()
         gap = np.diff(self.sid, prepend=-9) != 1
         self.start = np.r_[True, seq[1:] != seq[:-1]] | gap
+        self.fold = self.uid
         self.move, self.move_names = self._movement()
 
     def _movement(self):
@@ -129,7 +135,18 @@ class Choices:
         out["time"] = np.stack([v * f[c].to_numpy(float)[:, None] for c in tc for v in ((1 - go)[None], (mid * go)[None])], 2) \
             if tc else np.zeros((self.n, self.B, 0))
         names["time"] = [f"{v}_x_{c}" for c in tc for v in ("stay", "distance")]
+        cc = [c for c in ("solar_sin24", "solar_cos24", "solar_sin12", "solar_cos12", "moon_dark") if c in f]
+        if cc:
+            out["clock"] = np.stack([v * f[c].to_numpy(float)[:, None] for c in cc for v in ((1 - go)[None], (mid * go)[None])], 2)
+            names["clock"] = [f"{v}_x_{c}" for c in cc for v in ("stay", "distance")]
         return {k: v.astype(np.float32) for k, v in out.items()}, names
+
+    def slow(self, days):
+        """(start, hold): sequences run through gaps; ``hold`` = the mode must stay as it was (same animal, same window)."""
+        t = pd.DatetimeIndex(self.first["time_start"]).to_numpy("datetime64[s]").astype(float) / 86400
+        w = np.floor(t / float(days))
+        new = np.r_[True, self.uid[1:] != self.uid[:-1]]
+        return new, np.r_[False, (self.uid[1:] == self.uid[:-1]) & (w[1:] == w[:-1])]
 
     def features(self, groups, use):
         """(names, column pairs) of the reward groups ``use``; groups with unknown columns are dropped with a warning."""
@@ -178,14 +195,14 @@ class Choices:
             vals.append(u)
         return out, vals
 
-    def switching(self, names, train):
+    def switching(self, names, train, stayed=True):
         """(n, p) standardised current cell and time, plus whether the animal stayed in the step before."""
         have = [c for c in names or [] if c in self.tab]
         x = self.tab[have].to_numpy(float)[self.stay_rows]
         mu, sd = np.nanmean(x[train], 0), np.nanstd(x[train], 0)
         x = np.nan_to_num((x - mu) / np.where(sd > 1e-6, sd, 1))
         ps = self.first["prev_stay"].to_numpy(float)
-        return np.c_[x, ps - ps.mean()], have + ["prev_stay"]
+        return (np.c_[x, ps - ps.mean()], have + ["prev_stay"]) if stayed else (x, have)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -246,6 +263,8 @@ def _filter(p, eb, ec, d, K):
         return eb[:, 0], eb[:, 0] + ec[:, 0], jnp.zeros_like(eb)
     lpi = lsm(p["pi"])
     lT = lsm(p["A"][None] + (d["U"] @ p["S"].T)[:, None, :], axis=2)            # into step t, given the cell and time at t
+    if "hold" in d:
+        lT = jnp.where(d["hold"][:, None, None], jnp.where(jnp.eye(K) > 0, 0.0, -1e9), lT)
 
     def step(post, x):
         t, b, c, s = x
@@ -303,10 +322,14 @@ class Problem:
         X, self.stats = ch.reward_array(self.cols, train)
         cls, self.vals = ch.class_array(cn)
         M = np.concatenate([ch.move[t] for t in spec["move"]], 2)
-        U, self.switch_names = ch.switching(cfg.get("switching"), train)
+        U, self.switch_names = ch.switching(spec.get("switching", cfg.get("switching")), train, not spec.get("slow_days"))
+        self.lead = next((j for j, (f, c) in enumerate(self.cols) if f == spec.get("order_by") and c is None), None)
         self.d = dict(X=jnp.asarray(X), cls=[jnp.asarray(c) for c in cls], M=jnp.asarray(M), U=jnp.asarray(U), mask=jnp.asarray(ch.mask),
                       open=jnp.asarray(ch.open), rival=jnp.asarray(ch.rival), bin=jnp.asarray(ch.bin), start=jnp.asarray(ch.start))
         self.sh = (K, M.shape[2], len(self.cols), tuple(len(v) for v in self.vals), U.shape[1])
+        if spec.get("slow_days"):
+            st, hold = ch.slow(spec["slow_days"])
+            self.d.update(start=jnp.asarray(st), hold=jnp.asarray(hold))
         self.move_names = sum((ch.move_names[t] for t in spec["move"]), [])
         self.has_reward = bool(self.cols or cn)
 
@@ -333,16 +356,18 @@ class Problem:
                 x += rng.normal(0, 0.1, x.shape)
             else:
                 x = x * (1 + rng.normal(0, 0.5, x.shape)) + rng.normal(0, 0.05, x.shape)
+                if k == "w" and self.lead is not None:
+                    x[:, self.lead] = p1[k][0, self.lead] * np.linspace(2, 0, K)
             out.append(x.ravel())
         return np.concatenate(out + [np.zeros(K), (3.0 * np.eye(K)).ravel(), np.zeros(K * U)])
 
     def order(self, theta, train):
-        """Sort the modes by how often they stay (first = most)."""
+        """Sort the modes by how often they stay (first = most), or by the weight of ``order_by`` (first = lowest)."""
         if self.K == 1:
             return theta
         p, _ = _parts(np.asarray(theta), self.sh)
-        stay = []
-        for k in range(self.K):
+        stay = [] if self.lead is None else list(-p["w"][:, self.lead])
+        for k in range(self.K if self.lead is None else 0):
             q = {a: (b[k:k + 1] if a not in ("A", "S", "pi") else b) for a, b in p.items()}
             sh1 = (1,) + self.sh[1:]
             th = np.concatenate([q[a].ravel() for a in ["move", "w"] + [f"c{j}" for j in range(len(self.sh[3]))]])
@@ -355,8 +380,8 @@ class Problem:
 
 
 def folds_of(ch, cfg):
-    fs = group_folds(pd.Series(ch.uid), int(cfg.get("n_folds", 5)), int(cfg.get("seed", 0)))
-    return [np.isin(ch.uid, list(f)) for f in fs]
+    fs = group_folds(pd.Series(ch.fold), int(cfg.get("n_folds", 5)), int(cfg.get("seed", 0)))
+    return [np.isin(ch.fold, list(f)) for f in fs]
 
 
 def fit_fold(ch, spec, cfg, test, K, one=None):
@@ -368,8 +393,8 @@ def fit_fold(ch, spec, cfg, test, K, one=None):
     if K == 1:
         l2, inner = grid[0], {}
         if pr.has_reward and len(grid) > 1:
-            u = sorted(set(ch.uid[train]))
-            hold = np.isin(ch.uid, list(np.random.default_rng(int(cfg.get("seed", 0)) + 1).permutation(u)[:max(1, len(u) // 4)]))
+            u = sorted(set(ch.fold[train]))
+            hold = np.isin(ch.fold, list(np.random.default_rng(int(cfg.get("seed", 0)) + 1).permutation(u)[:max(1, len(u) // 4)]))
             th = np.zeros(n_params(pr.sh))
             for g in sorted(grid, reverse=True):                          # strong to weak, each started from the one before
                 th, _ = pr.fit(train & ~hold, g, th, it)
@@ -439,6 +464,8 @@ def load(cfg):
     if lost:
         print(f"WARNING: required columns not in the table, ignored: {lost}")
     ch = Choices(tab, rc["ring_edges_km"], [c for c in req if c in tab])
+    if cfg.get("fold_by"):
+        ch.fold = ch.first[cfg["fold_by"]].astype(str).to_numpy()
     print(f"{ch.n} steps of {len(set(ch.uid))} animals, {ch.B} bins; {ch.n_lost} of {ch.n_all} steps left out (not on mapped cells)")
     return ch
 
@@ -458,7 +485,7 @@ def _key(ch, spec, cfg, extra):
     g = {k: (cfg.get("groups") or {}).get(k) for k in spec.get("reward") or []}
     x = ch.first[["stratum_id", "cell"]].to_numpy().sum(0).tolist()
     s = json.dumps([spec, g, extra, x, ch.n, cfg.get("switching"), cfg.get("n_folds"), cfg.get("seed"), cfg.get("l2_grid"), cfg.get("n_starts"),
-                    cfg.get("max_iter"), sorted(cfg.get("require") or [])], sort_keys=True, default=str)
+                    cfg.get("max_iter"), sorted(cfg.get("require") or [])] + ([cfg["fold_by"]] if cfg.get("fold_by") else []), sort_keys=True, default=str)
     return hashlib.sha1(s.encode()).hexdigest()[:16]
 
 
@@ -515,7 +542,7 @@ def collect_scores(ch, cfg):
             for r, test in zip(rs, folds):
                 b[test] = r["logp_bin"][test]
                 t[test] = r["logp_total"][test] if "logp_total" in r else (r["logp_bin"] + chance)[test]
-            rows.append(pd.DataFrame(dict(stratum_id=ch.sid, group=ch.uid, model=f"{name}_k{K}", bin=b, total=t, cell=t - b)))
+            rows.append(pd.DataFrame(dict(stratum_id=ch.sid, group=ch.fold, model=f"{name}_k{K}", bin=b, total=t, cell=t - b)))
             modes[f"{name}_k{K}"], l2[f"{name}_k{K}"] = [r["modes"] for r in rs], [float(r["l2"]) for r in rs]
     return (pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()), modes, l2
 
@@ -587,7 +614,7 @@ def coefficients(ch, cfg, od):
         cols = ch.features(cfg.get("groups") or {}, spec.get("reward"))
         mv = sum((ch.move_names[t] for t in spec["move"]), [])
         _, vals = ch.class_array(spec.get("classes"))
-        sw = [c for c in cfg.get("switching") or [] if c in ch.tab] + ["prev_stay"]
+        sw = [c for c in spec.get("switching", cfg.get("switching")) or [] if c in ch.tab] + ([] if spec.get("slow_days") else ["prev_stay"])
         for K in cfg.get("k", [1, 2]):
             rs = [_read(os.path.join(od, "fits", f"{name}_k{K}_f{f}.npz"), _key(ch, spec, cfg, K)) for f in range(len(folds))]
             if any(r is None for r in rs):

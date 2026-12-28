@@ -128,3 +128,24 @@ def test_run_end_to_end(world, tmp_path, capsys):
     before = os.path.getmtime(f)
     ms.main(["-y", str(p), "--k", "1"])                                          # finished fits are kept
     assert os.path.getmtime(f) == before
+
+
+def test_slow_modes_hold_inside_windows_and_cross_gaps():
+    from naturenet.models.irl import social_known as sk
+    from naturenet.models.ssf import social_features as sf
+    from naturenet.models.ssf.ring_candidates import build
+    o = {**sk.DEFAULT, "n_animals": 3, "n_steps": 420}
+    tr, _, _, grid = sk.simulate("ranging", o, np.random.default_rng(0))
+    tab, _ = build(tr, grid, o["ring_edges_km"], 4.8, 4, dict(n_animals=3, min_steps=50, n_blocks=3, block_steps=60), 0)
+    tab = sf.add_home(sf.add_clock(tab), tr)
+    ch = ms.Choices(tab, o["ring_edges_km"], [])
+    st, hold = ch.slow(10)
+    assert st.sum() == len(set(ch.uid)) < ch.start.sum() and not (st & hold).any()
+    cfg = dict(groups=dict(home=["home_log"]), n_folds=3, l2_grid=[10], n_starts=1, max_iter=30, switching=["dark"])
+    spec = dict(move=["ring", "clock"], reward=["home"], slow_days=10, order_by="home_log", switching=[])
+    test = ms.folds_of(ch, cfg)[0]
+    r = ms.fit_fold(ch, spec, cfg, test, 2, ms.fit_fold(ch, spec, cfg, test, 1))
+    p, _ = ms._parts(r["theta"], r["problem"].sh)
+    assert np.isfinite(r["logp_total"]).all() and p["w"][0, 0] <= p["w"][1, 0] and p["S"].shape == (2, 0)
+    assert "stay_x_solar_sin24" in r["problem"].move_names
+
