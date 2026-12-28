@@ -120,6 +120,26 @@ def test_s2_download_regrid_report():
     print("PASS test_s2_download_regrid_report")
 
 
+def test_s2c_scenes_added_later():
+    """Scene dates that grow after the first download: the year is fetched again and only changed rasters are redone."""
+    import rasterio
+    with tempfile.TemporaryDirectory() as tmp:
+        conf, fetch = _setup(tmp)
+        idx = pd.read_csv(conf["scene_index_csv"])
+        idx[idx["t"] < 8].to_csv(conf["scene_index_csv"], index=False)
+        S.download(conf, fetch=fetch)
+        idx.to_csv(conf["scene_index_csv"], index=False)
+        S.regrid(conf)                                       # the later scenes find no composite
+        rd = lambda t: rasterio.open(S.out_path(conf, t)).read(1)
+        assert (rd(24) == -1).all()
+        kept = os.stat(S.out_path(conf, 0)).st_mtime_ns
+        S.download(conf, fetch=fetch)
+        S.regrid(conf)
+        assert (rd(24) > 0).any() and (rd(10) > 0).any()
+        assert os.stat(S.out_path(conf, 0)).st_mtime_ns == kept
+    print("PASS test_s2c_scenes_added_later")
+
+
 def test_s2b_coast_fill():
     a = np.array([[3, -1, -1, -1], [3, -1, -1, 14]], np.int16)
     assert S.coast_fill(a, 0).tolist() == a.tolist()
@@ -171,5 +191,6 @@ if __name__ == "__main__":
     test_s1_composite_lookup()
     test_s2_download_regrid_report()
     test_s2b_coast_fill()
+    test_s2c_scenes_added_later()
     test_s3_categorical_level()
     test_s4_level_configs()

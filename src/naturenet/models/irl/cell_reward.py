@@ -132,7 +132,9 @@ class CellReward:
         """V (cells, B) after ``horizon`` planning moves on reward r (cells, B)."""
         if self.gamma == 0:
             return torch.zeros_like(r)
-        P = torch.exp(self.K0 + self.M0 @ th_m[:2])                 # distance terms only: no heading while planning
+        # distance terms only: no heading while planning. Rows sum to 1, so without a reward V is 0 everywhere and the
+        # movement model is nested in every reward model
+        P = torch.softmax(self.K0 + self.M0 @ th_m[:2], 1)
         V = torch.zeros_like(r)
         for _ in range(self.H):
             z = r + self.gamma * V
@@ -164,17 +166,79 @@ class CellReward:
             tot += loss.detach()
         return tot + .5 * self.l2 / float(W) * (th.double() ** 2).sum(), g + self.l2 / W * th
 
-    def fit(self, th0=None, max_iter=200, tol=1e-5):
-        """L-BFGS on the exact gradient (scipy). Returns theta and a report."""
-        from scipy.optimize import minimize
+    @torch.no_grad()
+    def fisher(self, th):
+        """Curvature of the likelihood at theta when only the next cell counts (gamma 0): exact there, a scale otherwise."""
+        th = torch.as_tensor(th, dtype=torch.float32, device=self.dev)
+        n = self.nm + self.nr
+        H, W = torch.zeros(n, n, dtype=torch.float64, device=self.dev), float(self.st["w"].sum())
+        for a in range(0, len(self.uctx), self.batch):
+            b = min(a + self.batch, len(self.uctx))
+            s = slice(int(self.first[a]), int(self.first[b]))
+            c = self.st["cand"][s].long()
+            F = torch.cat([self.st["move"][s], self.features(self.uctx[a:b])[(self.cpos[s] - a)[:, None], c.clamp_min(0)]], 2)
+            x = self.st["logK"][s] + F @ th
+            q = torch.where(c >= 0, x, torch.full_like(x, -torch.inf)).softmax(1)
+            F = F - (q[..., None] * F).sum(1, keepdim=True)
+            F = (F * (q * self.st["w"][s][:, None]).sqrt()[..., None]).reshape(-1, n)
+            H += (F.T @ F).double()
+        H = H / W + self.l2 / W * torch.eye(n, dtype=torch.float64, device=self.dev)
+        return H.cpu().numpy()
+
+    def _nll(self, x, grad=True):
+        v, g = self.nll(torch.as_tensor(x, dtype=torch.float32, device=self.dev), grad=grad)
+        return float(v), g.double().cpu().numpy()
+
+    def fit(self, th0=None, max_iter=200, tol=1e-7):
+        """Returns theta and a report. gamma 0 is a convex problem, solved with Newton steps. With gamma > 0 L-BFGS runs in
+        coordinates scaled by the curvature, from ``th0`` and from ``th0`` with the reward shrunk by 1 - gamma, and starts
+        again where it stopped until nothing is gained; the better result is kept."""
         x0 = np.zeros(self.nm + self.nr) if th0 is None else np.asarray(th0, float)
+        return self._newton(x0, max_iter, tol) if self.gamma == 0 else self._scaled(x0, max_iter, tol)
 
-        def f(x):
-            v, g = self.nll(torch.as_tensor(x, dtype=torch.float32, device=self.dev), grad=True)
-            return float(v), g.double().cpu().numpy()
+    def _newton(self, x, max_iter, tol):
+        v, g = self._nll(x)
+        ok, k = False, 0
+        for k in range(1, max_iter + 1):
+            d = -np.linalg.solve(self.fisher(x) + 1e-10 * np.eye(len(x)), g)
+            if -(g @ d) / 2 < tol:                               # expected gain of the step
+                ok = True
+                break
+            t = 1.0
+            while t > 1e-4:
+                w, h = self._nll(x + t * d)
+                if w < v:
+                    break
+                t /= 2
+            else:
+                ok = -(g @ d) / 2 < 1e-5                         # no gain left at the precision of the sums
+                break
+            x, v, g = x + t * d, w, h
+        return x, dict(converged=ok, iterations=k, nll=v, message="newton")
 
-        o = minimize(f, x0, jac=True, method="L-BFGS-B", options=dict(maxiter=max_iter, gtol=tol, ftol=1e-9))
-        return o.x, dict(converged=bool(o.success), iterations=int(o.nit), nll=float(o.fun), message=str(o.message))
+    def _scaled(self, x0, max_iter, tol):
+        from scipy.optimize import minimize
+        best = None
+        for shrink in (1.0, 1.0 - self.gamma):
+            x = np.r_[x0[:self.nm], x0[self.nm:] * shrink]
+            v, n, ok = self._nll(x, False)[0], 0, False
+            while n < max_iter:
+                C = np.linalg.inv(np.linalg.cholesky(self.fisher(x) + 1e-8 * np.eye(len(x)))).T
+
+                def f(z, x=x, C=C):
+                    w, g = self._nll(x + C @ z)
+                    return w, C.T @ g
+
+                o = minimize(f, np.zeros(len(x)), jac=True, method="L-BFGS-B",
+                             options=dict(maxiter=max_iter - n, gtol=1e-5, ftol=1e-9, maxcor=20))
+                n += max(int(o.nit), 1)
+                gain, x, v = v - float(o.fun), x + C @ o.x, float(o.fun)
+                if gain < max(tol, 1e-6):
+                    ok = True
+                    break
+            if best is None or v < best[1]["nll"]:
+                best = x, dict(converged=ok, iterations=n, nll=v, message=f"scaled, start {shrink:g}")
+        return best
 
     @torch.no_grad()
     def logp(self, th):

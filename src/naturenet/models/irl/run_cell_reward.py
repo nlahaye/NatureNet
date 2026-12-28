@@ -21,12 +21,16 @@ Config::
     trips: {pm: PM, pb: PB}     # column trip -> indicator
     radius_km: 350
     cells: {ocean: .../cells_ocean.npz, state: ...}      # environment.cell_stack; missing files are skipped
+    require: [ocean, state]     # optional: steps need scenes in these files only (default: in all). Sets whose file is not
+                                # listed need the same steps, so give a file with fewer scenes its own config and out_dir
+    steps_parquet: ...          # optional: steps made by another config (default <out_dir>/steps.parquet)
     geometry: ocean             # the file that gives grid, usable cells and static features
     sets:                       # reward sets: cells = map features (null = none), wrong_year = scenes of the wrong year
       static: {cells: null}
       ocean: {cells: ocean}
       ocean_wrong_year: {cells: ocean, wrong_year: true}
       movement: {cells: null, homing: false, static: false}
+      ocean_hmm: {cells: ocean, movement_model: hmm, gammas: [0]}     # movement = prediction of the HMM (run hmm first)
     gammas: [0, 0.5, 0.9]
     horizon: 8
     l2: 0.001
@@ -36,7 +40,7 @@ Config::
     simulate: {split: animal, n: 20, min_steps: 10}
     out_dir: ...
 
-Every set is scored on the same steps: those whose scenes, of the actual and the wrong year, exist in all cell files.
+Every set is scored on the same steps: those whose scenes, of the actual and the wrong year, exist in the required cell files.
 Finished folds are kept, so an interrupted fit continues where it stopped.
 """
 from __future__ import annotations
@@ -75,13 +79,17 @@ def km(la1, lo1, la2, lo2):
     return 2 * 6371.0088 * np.arcsin(np.sqrt(np.clip(h, 0, 1)))
 
 
+def steps_path(cfg):
+    return cfg.get("steps_parquet") or os.path.join(cfg["out_dir"], "steps.parquet")
+
+
 # ---------------------------------------------------------------------------------------------------------- steps
 def build_steps(cfg):
-    out = os.path.join(cfg["out_dir"], "steps.parquet")
+    out = steps_path(cfg)
     if os.path.exists(out):
         print(f"exists: {out}")
         return
-    os.makedirs(cfg["out_dir"], exist_ok=True)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
     d = pd.read_csv(cfg["tracks_csv"], usecols=["uid", "timestamp", "latitude", "longitude"], dtype={"uid": str})
     d["timestamp"] = pd.to_datetime(d["timestamp"], format="mixed", utc=True).dt.tz_convert(None)
     x = d["uid"].str.extract(r"^(.*?)(?:__aug(\d+))?$")
@@ -157,16 +165,20 @@ class Data:
         self.g = Grid(geo["lat"], geo["lon"], geo["shape"], geo["res"], geo["lat_max"], geo["lon_min"], geo["water"],
                       cfg["radius_km"], self.dev)
         self.w = np.flatnonzero(self.g.water)
-        s = pd.read_parquet(os.path.join(cfg["out_dir"], "steps.parquet"))
+        s = pd.read_parquet(steps_path(cfg))
         self.st_all = len(s[s["rep"] == 0])
         ok = np.ones(len(s), bool)
-        for c in self.cells.values():
+        for k in cfg.get("require") or list(self.cells):
+            if k not in self.cells:
+                print(f"WARNING: steps are not limited to the scenes of {k}: its cell file is missing")
+                continue
+            c = self.cells[k]
             ok &= s["t"].isin(c["t"]).to_numpy()
             if "t_wrong" in s:
                 ok &= s["t_wrong"].isin(c["t"]).to_numpy()
         s = s[ok].reset_index(drop=True)
         self.tent = fit_tentative_steps(s[s["rep"] == 0])
-        self.s, self.move = s, None
+        self.s, self.base = s, None                              # base: replaces logK when set
         sx = geo["static"][self.w]
         self.static = torch.as_tensor((sx - sx.mean(0)) / sd1(sx.std(0)), device=self.dev, dtype=torch.float32)
         self.ctx = s[s["rep"] == 0].drop_duplicates("ctx").set_index("ctx")
@@ -202,6 +214,18 @@ class Data:
         self.s, self.cand, self.logK, self.mraw, self.obs = s[ok].reset_index(drop=True), c[k], lk[k], mv[k], hit[k].int().argmax(1)
         n = self.s.groupby("ctx")["rep"].transform("size")
         self.s["w"] = 1.0 / n
+
+    def hmm_kernel(self, split, fold):
+        """Log movement kernel of every step predicted by the HMM of this fold (written by the stage hmm)."""
+        z = np.load(os.path.join(self.cfg["out_dir"], "fits", f"hmm_{split}", f"fold{fold}.npz"))
+        par = [dict(zip(("gamma_shape", "gamma_scale", "vm_kappa", "vm_mu"), v)) for v in z["params"]]
+        pr = torch.as_tensor(z["log_prior"][pd.Index(z["ctx"]).get_indexer(self.s["ctx"])], dtype=torch.float32)
+        out = []
+        for a in range(0, len(self.s), 4096):
+            q = self.s.iloc[a:a + 4096]
+            lk = kernel(self.g, q["lat"], q["lon"], q["heading"], par)[1].cpu()
+            out.append(torch.logsumexp(lk + pr[a:a + 4096, None], -1))
+        return torch.cat(out)
 
     def stats(self, train):
         """Scaling from the training steps only."""
@@ -254,7 +278,7 @@ class Data:
         K, M, _ = self.plan
         mm, ms = (torch.as_tensor(st[k][:2], device=self.dev) for k in ("m_mean", "m_sd"))
         ix = torch.as_tensor(idx)
-        steps = dict(cand=self.cand[ix], logK=self.logK[ix][..., 0], move=self.moves(st, ix), obs=self.obs[ix],
+        steps = dict(cand=self.cand[ix], logK=self.logK[ix][..., 0] if self.base is None else self.base[ix], move=self.moves(st, ix), obs=self.obs[ix],
                      ctx=torch.as_tensor(self.s["ctx"].to_numpy()[idx]), w=torch.as_tensor(self.s["w"].to_numpy()[idx], dtype=torch.float32))
         c = self.cfg
         return CellReward(K, (M - mm) / ms, fs, nr, {k: v.to(self.dev) for k, v in steps.items()}, gamma, c["horizon"],
@@ -299,6 +323,9 @@ def fit(cfg, name, split):
     if spec.get("cells") and spec["cells"] not in D.cells:
         print(f"WARNING: set {name} skipped: no cell file for {spec['cells']}")
         return
+    if spec.get("movement_model") == "hmm" and not os.path.exists(os.path.join(cfg["out_dir"], "fits", f"hmm_{split}", "scores.parquet")):
+        print(f"WARNING: set {name} skipped: no finished HMM for {split}")
+        return
     D.prepare()
     D.plan = planning_kernel(D.g, D.tent)
     gammas = [float(x) for x in (spec.get("gammas") or cfg["gammas"])]
@@ -321,6 +348,7 @@ def fit(cfg, name, split):
                 st["_train"] = tr
                 fs, names, nf = D.features(spec, st)
                 st.pop("_train")
+                D.base = D.hmm_kernel(split, k) if spec.get("movement_model") == "hmm" else None
             m = D.model(fs, len(names), st, tr, gm)
             th, rep = m.fit(th, int(cfg.get("max_iter", 200)))
             del m
@@ -373,7 +401,7 @@ def hmm(cfg, split):
     D.prepare()
     keep = D.s
     h, n = cfg.get("hmm") or {}, int((cfg.get("hmm") or {}).get("states", 3))
-    a = pd.read_parquet(os.path.join(cfg["out_dir"], "steps.parquet"))
+    a = pd.read_parquet(steps_path(cfg))
     a = a[a["rep"] == 0].sort_values(["uid", "time_start"]).reset_index(drop=True)
     new = (a["uid"] != a["uid"].shift()) | (a["time_start"] != a["time"].shift())
     a["track_id"] = a["uid"] + "_" + new.cumsum().astype(str)
@@ -393,7 +421,7 @@ def hmm(cfg, split):
         G[~np.eye(n, dtype=bool)] = p["trans"][:, 0]
         G = np.exp(G) / np.exp(G).sum(1, keepdims=True)
         d0 = np.exp(np.r_[0, p["delta"]])
-        y = a[a["uid"].isin(set(keep["uid"].iloc[te]))].copy()
+        y = a                                                   # every step: rewards on top of the HMM train on them
         prior = np.zeros((len(y), n))
         from scipy import stats
         E = np.column_stack([stats.gamma.pdf(y["step_m"], q["gamma_shape"], scale=q["gamma_scale"]) *
@@ -406,6 +434,8 @@ def hmm(cfg, split):
                 e = f * E[i - 1]
                 f = (e / max(e.sum(), 1e-300)) @ G
             prior[i] = f
+        np.savez_compressed(os.path.join(od, f"fold{k}.npz"), ctx=y["ctx"].to_numpy(), log_prior=np.log(np.clip(prior, 1e-12, None)),
+                            params=np.array([[v[c] for c in ("gamma_shape", "gamma_scale", "vm_kappa", "vm_mu")] for v in par]))
         q = keep.iloc[te]
         pr = torch.as_tensor(np.log(np.clip(prior[pd.Index(y["ctx"]).get_indexer(q["ctx"])], 1e-12, None)))
         lp = []
