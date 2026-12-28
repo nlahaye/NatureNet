@@ -103,8 +103,10 @@ def _logp(u, st, seg):
     return u - (m + np.log(np.add.reduceat(np.exp(u - m[seg]), st)))[seg]
 
 
-def _blocks(df, X, V, layers):
+def _blocks(df, X, V, layers, offset=None, weight=None):
     """Per animal: rows [shared | animal | trip 1 | trip 2 ...] and its steps."""
+    offset = np.zeros(len(df)) if offset is None else np.asarray(offset, float)
+    weight = np.ones(len(df)) if weight is None else np.asarray(weight, float)
     g, t, s = (df[c].to_numpy() for c in ("group_id", "uid", "stratum_id"))
     edges = np.r_[_starts(g), len(g)]
     out = []
@@ -114,12 +116,13 @@ def _blocks(df, X, V, layers):
         trips = pd.unique(t[a:b]) if layers else []
         Z = [V[a:b]] + [V[a:b] * (t[a:b] == u)[:, None] for u in trips] if layers else []
         out.append(dict(animal=g[a], M=np.hstack([X[a:b], *Z]), y=df["chosen"].to_numpy(float)[a:b], st=st, seg=seg,
-                        trips=len(trips)))
+                        trips=len(trips), o=offset[a:b], w=weight[a:b]))
     return out
 
 
-def fit(df, X, V, owner, l2, layers=True, max_outer=400, max_newton=30, tol=1e-3):
-    B = _blocks(df, X, V, layers)
+def fit(df, X, V, owner, l2, layers=True, max_outer=400, max_newton=30, tol=1e-3, offset=None, weight=None):
+    """``offset``: fixed part of the utility per row; ``weight``: per row, equal within a step (e.g. 1 / location-error copies)."""
+    B = _blocks(df, X, V, layers, offset, weight)
     p, q = X.shape[1], V.shape[1]
     names = list(dict.fromkeys(owner))
     own = np.array([names.index(o) for o in owner])
@@ -133,8 +136,8 @@ def fit(df, X, V, owner, l2, layers=True, max_outer=400, max_newton=30, tol=1e-3
     def value(beta, z):
         v = -0.5 * l2 * beta @ beta
         for b, zi in zip(B, z):
-            lp = _logp(b["M"] @ np.r_[beta, zi], b["st"], b["seg"])
-            v += lp @ b["y"] - 0.5 * (prior(b) * zi) @ zi
+            lp = _logp(b["o"] + b["M"] @ np.r_[beta, zi], b["st"], b["seg"])
+            v += lp @ (b["w"] * b["y"]) - 0.5 * (prior(b) * zi) @ zi
         return v
 
     def newton(beta, z):
@@ -143,10 +146,10 @@ def fit(df, X, V, owner, l2, layers=True, max_outer=400, max_newton=30, tol=1e-3
             S, rhs, parts = l2 * np.eye(p), -l2 * beta, []
             for b, zi in zip(B, z):
                 M, pr = b["M"], prior(b)
-                pi = np.exp(_logp(M @ np.r_[beta, zi], b["st"], b["seg"]))
+                pi, w = np.exp(_logp(b["o"] + M @ np.r_[beta, zi], b["st"], b["seg"])), b["w"]
                 E = np.add.reduceat(pi[:, None] * M, b["st"], axis=0)
-                H = (M * pi[:, None]).T @ M - E.T @ E
-                gr = M.T @ (b["y"] - pi)
+                H = (M * (w * pi)[:, None]).T @ M - (E * w[b["st"]][:, None]).T @ E
+                gr = M.T @ (w * (b["y"] - pi))
                 S += H[:p, :p]
                 rhs = rhs + gr[:p]
                 if layers:

@@ -58,7 +58,12 @@ def sun(lat, lon, h):
 
 
 def moon(lat, lon, h):
-    """Moon elevation and phase angle (degrees, 0 = full) at UTC hours since 1970. Low-precision series of the Astronomical
+    """Moon elevation and phase angle (degrees, 0 = full); see moon_position."""
+    return moon_position(lat, lon, h)[:2]
+
+
+def moon_position(lat, lon, h):
+    """Moon elevation, phase angle (0 = full) and azimuth (from north, clockwise), degrees, at UTC hours since 1970. Low-precision series of the Astronomical
     Almanac (about 0.3 degrees)."""
     r, sin, cos = np.radians, np.sin, np.cos
     d = np.asarray(h, float) / 24 - 10957.5                       # days since 2000-01-01 12:00
@@ -78,7 +83,9 @@ def moon(lat, lon, h):
     ha = r((280.46062 + 360.98564737 * d + np.asarray(lon, float)) % 360) - np.arctan2(y, x)
     la = r(np.asarray(lat, float))
     e = np.degrees(np.arcsin(np.clip(sin(la) * z + cos(la) * np.sqrt(np.clip(1 - z ** 2, 0, 1)) * cos(ha), -1, 1)))
-    return e - 0.95 * cos(r(e)), phase                            # seen from the surface, not from the centre of the Earth
+    c = np.sqrt(np.clip(1 - z ** 2, 0, 1))
+    az = np.degrees(np.arctan2(-c * sin(ha), z * cos(la) - c * cos(ha) * sin(la))) % 360
+    return e - 0.95 * cos(r(e)), phase, az                        # seen from the surface, not from the centre of the Earth
 
 
 def moonlight(lat, lon, h):
