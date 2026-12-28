@@ -179,7 +179,7 @@ class CellReward:
     @torch.no_grad()
     def logp(self, th):
         """Log probability of the observed cell of every step, in the order the steps were given."""
-        th = torch.as_tensor(np.asarray(th), dtype=torch.float32, device=self.dev)
+        th = torch.as_tensor(th, dtype=torch.float32, device=self.dev)
         out = torch.zeros(len(self.order), device=self.dev)
         for a in range(0, len(self.uctx), self.batch):
             x, s = self.logits(th, a, min(a + self.batch, len(self.uctx)))
@@ -189,7 +189,7 @@ class CellReward:
     @torch.no_grad()
     def maps(self, th, ctx):
         """Reward r and total attraction r + gamma V over the water cells, (B, cells) each."""
-        th = torch.as_tensor(np.asarray(th), dtype=torch.float32, device=self.dev)
+        th = torch.as_tensor(th, dtype=torch.float32, device=self.dev)
         th_m, beta = self.split(th)
         r = (self.features(torch.as_tensor(np.asarray(ctx), device=self.dev)) @ beta).T
         return r.T, (r + self.gamma * self.value(r, th_m)).T
