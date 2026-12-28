@@ -216,16 +216,8 @@ def layers(f, cols, cfg):
     return t, types
 
 
-def run(cfg, force=False):
-    od = cfg["out_dir"]
-    os.makedirs(od, exist_ok=True)
-    sp = os.path.join(od, "rhythm_summary.json")
-    if os.path.exists(sp) and not force:
-        print(f"{sp} exists")
-        return
-    man = read_manifest_or_warn(cfg["tracks_manifest"], "rhythms")
-    if man is None:
-        return
+def load_animals(cfg):
+    """One row per trip (index uid): group_id, trip, year, tag models; trips of manipulated animals are left out."""
     an = pd.read_csv(cfg["animals_csv"], dtype={"uid": str})
     an = an[an["trip"].notna() & (an["manipulated"].fillna("N") != "Y")].drop_duplicates("uid").set_index("uid")
     an["track_tag"], an["dive_tag"] = "unknown", "unknown"
@@ -236,6 +228,20 @@ def run(cfg, force=False):
         an["dive_tag"] = m["Tags_TDR1_Model"].astype("string").str.upper().reindex(an.index).to_numpy()
     else:
         print("WARNING: no tag table: repeatability may partly be the tag model")
+    return an
+
+
+def run(cfg, force=False):
+    od = cfg["out_dir"]
+    os.makedirs(od, exist_ok=True)
+    sp = os.path.join(od, "rhythm_summary.json")
+    if os.path.exists(sp) and not force:
+        print(f"{sp} exists")
+        return
+    man = read_manifest_or_warn(cfg["tracks_manifest"], "rhythms")
+    if man is None:
+        return
+    an = load_animals(cfg)
     tk = read_tracks(man["tracks"])
     tk = tk[tk["uid"].isin(an.index)]
     tracks = {u: g for u, g in tk.groupby("uid")}
