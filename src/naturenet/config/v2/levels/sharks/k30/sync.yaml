@@ -11,3 +11,11 @@ files:
 - config/v2/levels/sharks/k30/swirl_kfold.yaml
 - config/v2/levels/sharks/k30/hiql_final.yaml
 - config/v2/levels/sharks/k30/reward_env_projection_hiql.yaml
+- config/v2/levels/sharks/k30/hiavi_kfold_kin.yaml
+- config/v2/levels/sharks/k30/hiql_scales_kin_k5.yaml
+- config/v2/levels/sharks/k30/hiql_kfold_kin.yaml
+- config/v2/levels/sharks/k30/swirl_kfold_kin.yaml
+- config/v2/levels/sharks/k30/hiql_final_kin.yaml
+- config/v2/levels/sharks/k30/swirl_final_kin.yaml
+- config/v2/levels/sharks/k30/reward_env_projection_swirl_kin.yaml
+- config/v2/levels/sharks/k30/multiagent_kin_coupling.yaml

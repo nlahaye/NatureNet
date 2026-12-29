@@ -47,62 +47,107 @@ methods:
   yaml: parent/swirl_kfold.yaml
   color: '#ff9896'
 - name: hiavi
+  alias: hiql_kin_parent
+  label: HIQL+kin parent
+  yaml: parent/hiql_kfold_kin.yaml
+  color: '#9467bd'
+- name: hiavi
   alias: hiql_k30
   label: HIQL k30
   yaml: k30/hiavi_kfold.yaml
-  color: '#9467bd'
+  color: '#c5b0d5'
 - name: hiavi
   alias: iavi_k30
   label: IAVI k30 (K=1)
   yaml: k30/iavi_kfold.yaml
-  color: '#c5b0d5'
+  color: '#8c564b'
 - name: swirl_s1
   alias: swirl_s1_k30
   label: SWIRL S-1 k30
   yaml: k30/swirl_kfold.yaml
-  color: '#8c564b'
+  color: '#c49c94'
 - name: swirl_s2
   alias: swirl_s2_k30
   label: SWIRL S-2 k30
   yaml: k30/swirl_kfold.yaml
-  color: '#c49c94'
+  color: '#e377c2'
+- name: hiavi
+  alias: hiql_kin_k30
+  label: HIQL+kin k30
+  yaml: k30/hiql_kfold_kin.yaml
+  color: '#f7b6d2'
 - name: hiavi
   alias: hiql_k20
   label: HIQL k20
   yaml: k20/hiavi_kfold.yaml
-  color: '#e377c2'
+  color: '#bcbd22'
 - name: hiavi
   alias: iavi_k20
   label: IAVI k20 (K=1)
   yaml: k20/iavi_kfold.yaml
-  color: '#f7b6d2'
+  color: '#dbdb8d'
 - name: swirl_s1
   alias: swirl_s1_k20
   label: SWIRL S-1 k20
   yaml: k20/swirl_kfold.yaml
-  color: '#bcbd22'
+  color: '#17becf'
 - name: swirl_s2
   alias: swirl_s2_k20
   label: SWIRL S-2 k20
   yaml: k20/swirl_kfold.yaml
-  color: '#dbdb8d'
+  color: '#9edae5'
+- name: hiavi
+  alias: hiql_kin_k20
+  label: HIQL+kin k20
+  yaml: k20/hiql_kfold_kin.yaml
+  color: '#1f77b4'
 - name: hiavi
   alias: hiql_k12
   label: HIQL k12
   yaml: k12/hiavi_kfold.yaml
-  color: '#17becf'
+  color: '#aec7e8'
 - name: hiavi
   alias: iavi_k12
   label: IAVI k12 (K=1)
   yaml: k12/iavi_kfold.yaml
-  color: '#9edae5'
+  color: '#ff7f0e'
 - name: swirl_s1
   alias: swirl_s1_k12
   label: SWIRL S-1 k12
   yaml: k12/swirl_kfold.yaml
-  color: '#1f77b4'
+  color: '#ffbb78'
 - name: swirl_s2
   alias: swirl_s2_k12
   label: SWIRL S-2 k12
   yaml: k12/swirl_kfold.yaml
-  color: '#aec7e8'
+  color: '#2ca02c'
+- name: hiavi
+  alias: hiql_kin_k12
+  label: HIQL+kin k12
+  yaml: k12/hiql_kfold_kin.yaml
+  color: '#98df8a'
+- name: hiavi
+  alias: hiql_seascape
+  label: HIQL seascape
+  yaml: seascape/hiavi_kfold.yaml
+  color: '#d62728'
+- name: hiavi
+  alias: iavi_seascape
+  label: IAVI seascape (K=1)
+  yaml: seascape/iavi_kfold.yaml
+  color: '#ff9896'
+- name: swirl_s1
+  alias: swirl_s1_seascape
+  label: SWIRL S-1 seascape
+  yaml: seascape/swirl_kfold.yaml
+  color: '#9467bd'
+- name: swirl_s2
+  alias: swirl_s2_seascape
+  label: SWIRL S-2 seascape
+  yaml: seascape/swirl_kfold.yaml
+  color: '#c5b0d5'
+- name: hiavi
+  alias: hiql_kin_seascape
+  label: HIQL+kin seascape
+  yaml: seascape/hiql_kfold_kin.yaml
+  color: '#8c564b'

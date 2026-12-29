@@ -11,3 +11,12 @@ files:
 - config/v2/levels/whales/parent/swirl_kfold.yaml
 - config/v2/levels/whales/parent/hiql_final.yaml
 - config/v2/levels/whales/parent/reward_env_projection_hiql.yaml
+- config/v2/levels/whales/parent/hiavi_kfold_kin.yaml
+- config/v2/levels/whales/parent/hiql_scales_kin_k5.yaml
+- config/v2/levels/whales/parent/hiql_kfold_kin.yaml
+- config/v2/levels/whales/parent/swirl_kfold_kin.yaml
+- config/v2/levels/whales/parent/hiql_final_kin.yaml
+- config/v2/levels/whales/parent/swirl_final_kin.yaml
+- config/v2/levels/whales/parent/reward_env_projection_swirl_kin.yaml
+- config/v2/levels/whales/parent/reward_env_projection_swirl_kin_s1.yaml
+- config/v2/levels/whales/parent/multiagent_kin_coupling.yaml
