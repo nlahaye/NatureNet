@@ -265,7 +265,7 @@ class Problem:
         return torch.as_tensor(np.stack(out, 2)) if out else None
 
     def planning(self):
-        """Transition matrices of the movement states without a heading, (K, W, W), and their mixture."""
+        """Transition matrices (W, W) of the movement states without a heading, and of their mixture: lists of (matrix, transpose)."""
         if self._P0 is None:
             g, D = self.D.g, self.D
             pos = torch.full((g.ny * g.nx,), -1, dtype=torch.long, device=self.dev)
@@ -277,7 +277,9 @@ class Problem:
                 P[:, i + a, pos[x[i, j].long()]] = torch.exp(lk[i, j]).double().T
             P /= P.sum(2, keepdim=True).clamp_min(1e-30)
             v = np.linalg.matrix_power(self.G, 500)[0]                # long-run share of the states
-            self._P0 = P, torch.einsum("k,kij->ij", torch.as_tensor(v, dtype=torch.float64, device=self.dev), P)
+            mix = torch.einsum("k,kij->ij", torch.as_tensor(v, dtype=torch.float64, device=self.dev), P)
+            # a move reaches few cells: sparse, with the transpose for the gradient
+            self._P0 = tuple([(q.to_sparse_csr(), q.T.contiguous().to_sparse_csr()) for q in x] for x in (P, mix[None]))
         return self._P0
 
     def sector(self, idx):
@@ -301,6 +303,19 @@ def sectors(g, lat, col):
 
 
 # ---------------------------------------------------------------- models
+
+class Expect(torch.autograd.Function):
+    """Expected value after a move: x (groups, W, modes), one sparse matrix per mode."""
+
+    @staticmethod
+    def forward(ctx, x, T):
+        ctx.T = T
+        return torch.stack([(a @ x[..., k].T).T for k, (a, _) in enumerate(T)], 2)
+
+    @staticmethod
+    def backward(ctx, g):
+        return torch.stack([(b @ g[..., k].T).T for k, (_, b) in enumerate(ctx.T)], 2), None
+
 
 class Model:
     """One reward or one per movement state. Parameters are in coordinates scaled by the curvature at the movement states."""
@@ -339,13 +354,13 @@ class Model:
         if self.gamma == 0 or not self.nf:
             return r
         PK, mix = self.P.planning()
-        T = PK if self.own else mix[None]
+        T = PK if self.own else mix
         r = r.double()                                            # far cells are e^-100 below the best one
         out = [r[:, -1]]
         for b in range(r.shape[1] - 2, -1, -1):                   # the value after a move on day bin b: choices from b + 1 on
             u = out[-1]
             top = u.detach().amax(1, keepdim=True)
-            V = torch.log(torch.einsum("kij,gjk->gik", T, torch.exp(u - top)).clamp_min(1e-300)) + top
+            V = torch.log(Expect.apply(torch.exp(u - top), T).clamp_min(1e-300)) + top
             V = V - V.mean(1, keepdim=True)
             out.append(r[:, b] + self.gamma * V)
         return torch.stack(out[::-1], 1).float()
