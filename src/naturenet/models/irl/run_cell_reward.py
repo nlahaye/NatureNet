@@ -403,8 +403,10 @@ def path_reward(D, m, fs, th, nf, te):
 
 
 # ------------------------------------------------------------------------------------------------------------ hmm
-def hmm(cfg, split):
-    """Step-length / turning-angle HMM on the same steps: its prediction for the next step, integrated over the cells."""
+def hmm(cfg, split, only=None):
+    """Step-length / turning-angle HMM on the same steps: its prediction for the next step, integrated over the cells.
+
+    Finished folds are kept. ``only``: fit this fold and stop, so that folds can run side by side; a call without it joins them."""
     from naturenet.models.hmm.step_hmm import _fit_one
     od = os.path.join(cfg["out_dir"], "fits", f"hmm_{split}")
     done = os.path.join(od, "scores.parquet")
@@ -423,6 +425,13 @@ def hmm(cfg, split):
     a["step_m"], a["angle"] = a["sl"].clip(lower=1.0), a["ta"]          # km; the HMM only needs one unit throughout
     parts = []
     for k, (tr, te) in enumerate(splits(keep, cfg["splits"][split], int(cfg.get("seed", 0)))):
+        if only is not None and k != only:
+            continue
+        mine = os.path.join(od, f"fold{k}_scores.parquet")
+        if os.path.exists(mine) and os.path.exists(os.path.join(od, f"fold{k}.npz")):
+            print(f"exists: {mine}")
+            parts.append(pd.read_parquet(mine))
+            continue
         # training tracks: animals of the fold's training steps, with every step they have
         x = a[a["uid"].isin(set(keep["uid"].iloc[tr]))].reset_index(drop=True)
         mdl, res, *_ = _fit_one(x, dict(step_covs=[], trans=[]), n, dict(zeromass=False),
@@ -464,8 +473,14 @@ def hmm(cfg, split):
         o = q[["ctx", "uid", "group_id", "trip_year", "time_start"]].copy()
         o["logp"], o["set"], o["split"], o["fold"], o["gamma"] = torch.cat(lp).numpy(), "hmm", split, k, 0.0
         print(f"hmm {split} fold {k}: mean steps {np.round(mu).tolist()} km, held out {o['logp'].mean():.4f} per step", flush=True)
+        o.to_parquet(mine + ".tmp", index=False)
+        os.replace(mine + ".tmp", mine)                         # written last: the fold is finished when it exists
         parts.append(o)
-    pd.concat(parts, ignore_index=True).to_parquet(done, index=False)
+    if only is None:
+        pd.concat(parts, ignore_index=True).to_parquet(done + ".tmp", index=False)
+        os.replace(done + ".tmp", done)
+    elif not parts:
+        raise SystemExit(f"STOP: the split {split} has no fold {only}")
 
 
 # ------------------------------------------------------------------------------------------------------- simulate

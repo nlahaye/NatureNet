@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.irl.layered_reward`: `--states K` for the rewards, simulated trips and summary (not only the HMM); `by_states` compares the
+  rewards on several numbers of states. `run_cell_reward.hmm`: finished folds are kept and folds can run side by side (`hmm --fold`).
+- `telemetry.navigation moon_check`: is a bend toward the moon tied to a visible moon (clear, overcast, dim, below the horizon)?
 - `models.irl.mode_levels`: fits with different numbers of modes read together as levels of detail (nesting, readable modes, responses that
   hold at every level). Reads `map_swirl` fits and, with `levels: {source: hmm}`, the HMM states of `layered_reward`.
 - `models.irl.environment_views`: rewards built on different descriptions of the environment (measured variables, sensor inputs, encoder

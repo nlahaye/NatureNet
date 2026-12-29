@@ -3,6 +3,7 @@ Do travelling animals steer by the magnetic field, the moon or the stars?
 
     python -m naturenet.telemetry.navigation table   -y navigation_nes.yaml
     python -m naturenet.telemetry.navigation compass -y navigation_nes.yaml     # also: map, drift, storms, moon, stars
+    python -m naturenet.telemetry.navigation moon_check -y navigation_nes.yaml  # a bend toward the moon: seen, or a tide?
     python -m naturenet.telemetry.navigation sky     -y navigation_nes.yaml     # step conditions for models.irl.layered_reward
     python -m naturenet.telemetry.navigation summary -y navigation_nes.yaml
 
@@ -19,6 +20,11 @@ drift    The field changes from year to year. Is the latitude at which seals cro
          latitude that has the colony's inclination or intensity? Only as many data points as years.
 storms   Is steering less steady in magnetic storms (3-hourly ap index)?
 moon     Is it steadier under the moon, and does the course bend toward the moon?
+moon_check  Follow-up of a bend toward the moon, four parts in one regression: moon up and more than half lit under a clear sky, the
+         same under cloud, moon up and less than half lit, and moon below the horizon (bend toward the point opposite to it: the
+         twice-daily tide is the same half a lunar day later). An animal that sees the moon bends only in the first. Main question: is
+         the bend under a clear sky larger than under cloud? Once-daily tides are not covered by the fourth part, and thin
+         cloud may let the moon through.
 stars    In dark hours without a moon, is it steadier under a clear sky? The same test by day has to show less.
 
 Chance check: each cue is replaced by itself from the wrong place (field turned around the Earth's axis) or the wrong date
@@ -359,7 +365,7 @@ def compass(cfg):
 
         P = {"declination": decl(0), "great_circle": gc, "sunset": turn(ss - ss[start])}
         if name == "homeward":
-            b = bearing(lat, lon, d["home_lat"], d["home_lon"])
+            b = np.asarray(bearing(lat, lon, d["home_lat"], d["home_lon"]), float)
             P["home_direction"] = turn(b - b[start])
             ok &= np.abs(P["home_direction"]) < 90
         i = np.flatnonzero(ok)
@@ -551,6 +557,60 @@ def moon(cfg):
     return out
 
 
+PULLS = ("clear", "cloud", "dim", "below")
+
+
+def moon_check(cfg):
+    """The bend toward the moon in four parts (see above). Not part of ``summary``: it was asked after seeing its result."""
+    check_moon()
+    S, wx, out, v = steady(cfg), Weather(cfg["weather_dir"]), [], {}
+    if not wx.ok:
+        raise SystemExit("STOP: no cloud and wind files (plan 08b, job weather)")
+    S = S[S["sun"] < float(cfg.get("dark_below", -12))]
+    S = S[np.isfinite(wx.at("cloud", S["lat"].to_numpy(float), S["lon"].to_numpy(float), S["h"].to_numpy(float) + STEP / 2))]
+    names = dict(clear="moon up, more than half lit, clear sky", cloud="moon up, more than half lit, overcast",
+                 dim="moon up, less than half lit", below="moon below the horizon, toward the opposite point")
+    n, seed = int(cfg.get("n_shifts_moon_check", 1000)), int(cfg.get("seed", 0))
+    for name, d in travel_types(S):
+        lat, lon, h, run = (d[c].to_numpy(float) for c in ("lat", "lon", "h", "run"))
+        h = h + STEP / 2
+        away = np.sin(np.radians(sunset(lat, h) - run))
+        W = Within(d["dev"].to_numpy(), [np.where(np.isfinite(away), away, 0)], d["w"].to_numpy(), d["uid"].to_numpy(), d["group_id"].to_numpy(), cfg)
+
+        def parts(t):
+            e, ph, az = moon_position(lat, lon, t)
+            c = wx.at("cloud", lat, lon, t)
+            c = np.where(np.isfinite(c), c, np.nanmean(c))
+            side, lit = np.sin(np.radians(az - run)), (e > 0) & (ph < 90)
+            return [side * lit * (1 - c), side * lit * c, side * ((e > 0) & (ph >= 90)), -side * (e <= 0)]
+
+        def contrasts(b):
+            return np.column_stack([b, b[:, 0] - b[:, 1], b[:, 0] - b[:, 3]])
+        x = parts(h)
+        est, _, _, B = W.fit(x)
+        B, est = contrasts(B), contrasts(est[None])[0]
+        null = contrasts(np.array([W.fit(parts(h + s), ci=False) for s in shifts_of(d["uid"], 4, 25, n, seed)]))
+        lo, hi = np.quantile(B, .025, 0), np.quantile(B, .975, 0)
+        what = [*(names[k] for k in PULLS), "clear minus overcast", "clear minus below the horizon"]
+        used = ["> 0", "about 0", "about 0", "about 0", "> 0", "> 0"]
+        q = {}
+        for i, w in enumerate(what):
+            many = int((x[i] != 0).sum()) if i < 4 else len(d)
+            out.append(dict(row("moon_check", name, w, est[i], lo[i], hi[i], null[:, i], "degrees", used[i], many, W.animals, i == 4),
+                            smallest_effect_found=float(2.8 * np.nanstd(null[:, i]))))
+            q[w] = "toward" if lo[i] > 0 and out[-1]["p_chance"] < 0.05 else "away" if hi[i] < 0 and out[-1]["p_chance"] < 0.05 else "unclear"
+        seen, other = q[what[0]] == "toward", [what[i] for i in (1, 3) if q[what[i]] == "toward"]   # a dim moon can still be seen
+        v[name] = dict(parts=q, reading="needs the visible moon" if seen and q[what[4]] == "toward" and not other else
+                       "also without a visible moon: tide or another rhythm of the moon" if other else "undecided")
+    if out:
+        p = os.path.join(cfg["out_dir"], "moon_check.json")
+        with open(p + ".tmp", "w") as f:
+            json.dump(dict(verdict=v, created=now_utc(), code_versions=code_versions()), f, indent=1)
+        os.replace(p + ".tmp", p)
+        print(json.dumps(v, indent=1))
+    return out
+
+
 def stars(cfg):
     S, wx, out = steady(cfg), Weather(cfg["weather_dir"]), []
     if not wx.ok:
@@ -666,7 +726,7 @@ def summary(cfg):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["table", *TESTS, "sky", "summary"])
+    ap.add_argument("step", choices=["table", *TESTS, "moon_check", "sky", "summary"])
     ap.add_argument("-y", "--yaml", required=True)
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
@@ -681,7 +741,7 @@ def main(argv=None):
         return None
     if a.step in ("table", "sky"):
         return dict(table=make_table, sky=sky_conditions)[a.step](cfg, out)
-    rows = dict(compass=compass, map=magnetic_map, drift=drift, storms=storms, moon=moon, stars=stars)[a.step](cfg)
+    rows = dict(compass=compass, map=magnetic_map, drift=drift, storms=storms, moon=moon, moon_check=moon_check, stars=stars)[a.step](cfg)
     if not rows:
         print(f"WARNING: {a.step}: nothing could be tested")
         rows = [dict(test="info", travel="", quantity=f"{a.step}: not enough data to test", estimate=np.nan, primary=False, p_chance=np.nan,

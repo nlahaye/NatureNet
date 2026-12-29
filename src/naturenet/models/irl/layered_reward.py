@@ -14,6 +14,7 @@ add something to it. Location-error copies of a step share one unit of weight; s
     python -m naturenet.models.irl.layered_reward fold     -y layered_reward.yaml --split repeat --fold 0 [--group cues]
     python -m naturenet.models.irl.layered_reward simulate -y layered_reward.yaml --model personal --split repeat
     python -m naturenet.models.irl.layered_reward summary  -y layered_reward.yaml [--group cues]
+    python -m naturenet.models.irl.layered_reward by_states -y layered_reward.yaml
 
 Splits (one fold file for all jobs):
   repeat  a trip of an animal whose OTHER trips are in training: may the reward be personal?
@@ -30,8 +31,10 @@ Terms of a model (config ``models: {name: {terms: [...], style: true}}``):
 ``style`` adds the personal part. Such a model is scored three times: own, typical (no personal part) and swapped (the part of
 other animals on the same trip type). The animal's other trips may be earlier or later: this is a test of repeatability.
 
-``hmm --states K`` only asks how many movement states predict best (scores under <out_dir>/hmm_states/k<K>); the rewards use
-``hmm: states`` of the config.
+``--states K`` does a stage on top of an HMM with K states instead of ``hmm: states`` of the config; everything of it is under
+<out_dir>/hmm_states/k<K>. ``hmm --fold f`` fits one fold; ``hmm`` without it joins the folds and fits missing ones.
+``by_states`` puts the rewards on 3, 4, 7 ... states (``reward_states``) side by side: a result that holds on every level does not
+depend on how finely movement was divided; one that holds on some belongs to that view.
 
 Every fitted model is one file, so an interrupted fold continues where it stopped.
 """
@@ -556,6 +559,81 @@ def movement_states(cfg):
     write_json(cfg, "hmm_states.json", v)
 
 
+def with_states(cfg, k):
+    """The config of the same work on top of an HMM with k states."""
+    base = int((cfg.get("hmm") or {}).get("states", 3))
+    if k is None or int(k) == base:
+        return cfg
+    c = dict(cfg, steps_parquet=rc.steps_path(cfg), out_dir=os.path.join(cfg["out_dir"], "hmm_states", f"k{k}"))
+    c["hmm"] = {**(cfg.get("hmm") or {}), "states": int(k), **(cfg.get("hmm_states") or {})}
+    return c
+
+
+def by_states(cfg):
+    """Every comparison of ``summary`` on every number of states, and whether its gain changes with that number."""
+    base, least = int(cfg["hmm"]["states"]), float(cfg.get("min_gain", 0.001))
+    levels = [base, *sorted({int(k) for k in cfg.get("reward_states") or []} - {base})]
+    out, sim = [], []
+    for k in levels:
+        p = os.path.join(with_states(cfg, k)["out_dir"], "personal_simulated.csv")
+        if os.path.exists(p):
+            sim.append(pd.read_csv(p).assign(states=k))
+        else:
+            print(f"WARNING: {k} states: no simulated trips (summary --states {k})")
+    for split in cfg["splits"]:
+        d = {}
+        for k in levels:
+            x = read_scores(with_states(cfg, k), split, "main")
+            if x is not None and x["fold"].nunique() == int(cfg["splits"][split]["folds"]):
+                d[k] = x
+            else:
+                print(f"WARNING: {split}, {k} states: not finished; left out")
+        for a, b, sub in cfg["comparisons"][split] if d else []:
+            r = {}
+            for k, x in d.items():
+                x = x if sub == "all" else x[x[sub]]
+                g = compare(x, a, b, split, cfg, sub)
+                if g is None:
+                    continue
+                q = x[x["model"].isin([a, b])]
+                ok = bool(q["converged"].all())
+                w = q.pivot_table(index="stratum_id", columns="model", values="logp")
+                one = q[q["model"] == a]
+                r[k] = one.assign(model=f"k{k}", logp=one["stratum_id"].map(w[a] - w[b])).dropna(subset=["logp"])
+                e = dict(g, states=k, holds=bool(g["low"] > 0 and g["gain"] >= least), converged=ok)
+                if base in r and k != base:                       # paired: the same steps on both levels
+                    c = compare(pd.concat([r[k], r[base]]), f"k{k}", f"k{base}", split, cfg)
+                    e.update(change=c["gain"], change_low=c["low"], change_high=c["high"])
+                out.append(e)
+        if base in d:                                             # the whole model, not a gain: does it still pay to divide movement finer?
+            for a in ("hmm", "core", "ocean", "personal_own"):
+                for k in d:
+                    x = pd.concat([d[j][d[j]["model"] == a].assign(model=f"k{j}") for j in {k, base}])
+                    c = compare(x, f"k{k}", f"k{base}", split, cfg) if k != base else None
+                    if c:
+                        out.append(dict(c, model=f"{a}, {k} states", reference=f"{a}, {base} states", states=k, whole_model=True))
+    if not out:
+        raise SystemExit("STOP: no level is finished")
+    t = pd.DataFrame(out)
+    t["whole_model"] = t["whole_model"].eq(True) if "whole_model" in t else False
+    t.to_csv(os.path.join(cfg["out_dir"], "gains_by_states.csv"), index=False, float_format="%.5f")
+    v = {}
+    for (split, sub, a, b), g in t[~t["whole_model"]].groupby(["split", "trips", "model", "reference"], sort=False):
+        h = {int(k): bool(x) for k, x in zip(g["states"], g["holds"])}
+        kind = "not all levels finished" if len(h) < len(levels) else "every level" if all(h.values()) else "no level" if not any(h.values()) else "some levels"
+        lo, hi = (g[c] if c in g else pd.Series(dtype=float) for c in ("change_low", "change_high"))
+        v[f"{split}, {sub}: {a} over {b}"] = dict(holds_on=kind, levels=h, gain={int(k): round(float(x), 5) for k, x in zip(g["states"], g["gain"])},
+                                                  gain_changes=[int(k) for k, a_, b_ in zip(g["states"], lo, hi) if a_ > 0 or b_ < 0])
+    if sim:
+        x = pd.concat(sim, ignore_index=True)
+        x.to_csv(os.path.join(cfg["out_dir"], "simulated_by_states.csv"), index=False, float_format="%.4f")
+        print(x.pivot_table(index=["run", "statistic"], columns="states", values="distance").round(3).to_string())
+    print(t[["split", "trips", "model", "reference", "states", "gain", "low", "high"]].round(4).to_string(index=False))
+    print(json.dumps({k: x["holds_on"] for k, x in v.items()}, indent=1))
+    write_json(cfg, "rewards_by_states.json", dict(base=base, levels=levels, results=v,
+                                                   reading="levels are views of the same steps; 'some levels' means that the result depends on the view"))
+
+
 def simulated(cfg):
     from scipy.stats import wasserstein_distance
     out, res = [], {}
@@ -617,13 +695,13 @@ def write_json(cfg, name, v):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("stage", choices=["folds", "hmm", "states", "fold", "simulate", "summary"])
+    ap.add_argument("stage", choices=["folds", "hmm", "states", "fold", "simulate", "summary", "by_states"])
     ap.add_argument("-y", "--yaml", required=True)
     ap.add_argument("--split", default="repeat")
-    ap.add_argument("--fold", type=int, default=0)
+    ap.add_argument("--fold", type=int, help="fold: default 0; hmm: only this one")
     ap.add_argument("--group", choices=["main", "cues"], default="main")
     ap.add_argument("--model", default="personal")
-    ap.add_argument("--states", type=int, help="hmm only: another number of states, for comparison")
+    ap.add_argument("--states", type=int, help="on top of an HMM with this number of states")
     a = ap.parse_args(argv)
     with open(a.yaml) as f:
         cfg = yaml.safe_load(f)
@@ -634,20 +712,17 @@ def main(argv=None):
     if a.stage == "folds":
         make_folds(cfg)
     elif a.stage == "hmm":
-        if a.states:
-            cfg["steps_parquet"] = rc.steps_path(cfg)
-            cfg["out_dir"] = os.path.join(cfg["out_dir"], "hmm_states", f"k{a.states}")
-            cfg["hmm"] = dict(cfg.get("hmm") or {}, states=a.states)
-            cfg["hmm"].update(cfg.get("hmm_states") or {})
-        rc.hmm(cfg, a.split)
+        rc.hmm(with_states(cfg, a.states), a.split, a.fold)
     elif a.stage == "states":
         movement_states(cfg)
+    elif a.stage == "by_states":
+        by_states(cfg)
     elif a.stage == "fold":
-        run_fold(cfg, a.split, a.fold, a.group)
+        run_fold(with_states(cfg, a.states), a.split, a.fold or 0, a.group)
     elif a.stage == "simulate":
-        simulate(cfg, a.model, a.split)
+        simulate(with_states(cfg, a.states), a.model, a.split)
     else:
-        (summary if a.group == "main" else summary_cues)(cfg)
+        (summary if a.group == "main" else summary_cues)(with_states(cfg, a.states))
 
 
 if __name__ == "__main__":
