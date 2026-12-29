@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.irl.destination_reward`: why simulated trips drift. A one-step reward, a seasonal destination learned from other animals,
+  planning through the season, one reward per movement state (map-based SWIRL) and free action values (HIQL-style), all on the same
+  steps, cells and movement states; scored on the next step and on where animals are after set numbers of days.
 - `models.irl.layered_reward`: `--states K` for the rewards, simulated trips and summary (not only the HMM); `by_states` compares the
   rewards on several numbers of states. `run_cell_reward.hmm`: finished folds are kept and folds can run side by side (`hmm --fold`).
 - `telemetry.navigation moon_check`: is a bend toward the moon tied to a visible moon (clear, overcast, dim, below the horizon)?
