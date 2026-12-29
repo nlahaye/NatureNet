@@ -23,8 +23,8 @@ moon     Is it steadier under the moon, and does the course bend toward the moon
 moon_check  Follow-up of a bend toward the moon, four parts in one regression: moon up and more than half lit under a clear sky, the
          same under cloud, moon up and less than half lit, and moon below the horizon (bend toward the point opposite to it: the
          twice-daily tide is the same half a lunar day later). An animal that sees the moon bends only in the first. Main question: is
-         the bend under a clear sky larger than under cloud? Once-daily tides are not covered by the fourth part, and thin
-         cloud may let the moon through.
+         the bend under a clear sky larger than under cloud? Bends that come with clear or overcast weather whatever the moon does are
+         taken out first. Once-daily tides are not covered by the fourth part, and thin cloud may let the moon through.
 stars    In dark hours without a moon, is it steadier under a clear sky? The same test by day has to show less.
 
 Chance check: each cue is replaced by itself from the wrong place (field turned around the Earth's axis) or the wrong date
@@ -575,12 +575,15 @@ def moon_check(cfg):
         lat, lon, h, run = (d[c].to_numpy(float) for c in ("lat", "lon", "h", "run"))
         h = h + STEP / 2
         away = np.sin(np.radians(sunset(lat, h) - run))
-        W = Within(d["dev"].to_numpy(), [np.where(np.isfinite(away), away, 0)], d["w"].to_numpy(), d["uid"].to_numpy(), d["group_id"].to_numpy(), cfg)
+        c, r = wx.at("cloud", lat, lon, h), np.radians(run)
+        # the moon stands in the south, so a bend that comes with clear weather alone would look like a bend from or to the moon:
+        # the course may be drawn to any fixed compass direction, and differently under clear and overcast sky, moon or not
+        weather = [c, np.sin(r), np.cos(r), c * np.sin(r), c * np.cos(r)] if cfg.get("moon_check_weather", True) else []
+        W = Within(d["dev"].to_numpy(), [np.where(np.isfinite(away), away, 0), *weather], d["w"].to_numpy(), d["uid"].to_numpy(),
+                   d["group_id"].to_numpy(), cfg)
 
-        def parts(t):
+        def parts(t):                                             # only the moon is moved in time, the weather stays
             e, ph, az = moon_position(lat, lon, t)
-            c = wx.at("cloud", lat, lon, t)
-            c = np.where(np.isfinite(c), c, np.nanmean(c))
             side, lit = np.sin(np.radians(az - run)), (e > 0) & (ph < 90)
             return [side * lit * (1 - c), side * lit * c, side * ((e > 0) & (ph >= 90)), -side * (e <= 0)]
 
