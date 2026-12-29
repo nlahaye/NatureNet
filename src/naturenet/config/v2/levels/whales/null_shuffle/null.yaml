@@ -1,0 +1,11 @@
+# Environment level null_shuffle: shuffle null of /data/nlahaye/NatureNet/Blue_Whale_v2/ (movement unchanged, labels only).
+#   python -m naturenet.drivers.env_null -y config/v2/levels/whales/null_shuffle/null.yaml
+source_dir: /data/nlahaye/NatureNet/Blue_Whale_v2/
+dst_dir: /data/nlahaye/NatureNet/Blue_Whale_v2/levels/null_shuffle/
+df_run_uid: SWIRL_WHALE_1517
+mode: shuffle
+seed: 0
+output_uid: final_env_maps_
+source_mapper: /data/nlahaye/NatureNet/Blue_Whale_v2/env_clusters/final_env_maps__class_mapper.pkl
+link: true
+write_trans_prob: true

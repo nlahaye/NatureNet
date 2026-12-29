@@ -1,0 +1,9 @@
+# Environment level null_single: n_states = K_level + 1 in this level's configs only.
+#   python -m naturenet.environment.sync_v2_configs patch -y config/v2/levels/sharks/null_single/sync.yaml
+env_meta_json: /data/nlahaye/NatureNet_Env/Copernicus/v2/sharks/sharks_env_meta.json
+class_mapper: /data/nlahaye/NatureNet/Hammerhead_Out_v2/levels/null_single/env_clusters/final_env_maps__class_mapper.pkl
+invalid_state: absorbing
+sample_config: config/v2/environment/sharks_sample_inputs_v2.yaml
+files:
+- config/v2/levels/sharks/null_single/hiavi_kfold_kin.yaml
+- config/v2/levels/sharks/null_single/hiql_scales_kin_k5.yaml

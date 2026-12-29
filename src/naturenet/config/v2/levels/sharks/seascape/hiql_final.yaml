@@ -68,7 +68,7 @@ env_window:
   scene_index_csv: "/data/nlahaye/NatureNet_Env/Copernicus/v2/sharks/sharks_scene_index.csv"   # first .. last complete v2 scene day
   nearest_days: 0
 plot_inputs: True
-input_keys: ["__run_sync_v2_configs__"]   # synced: = input_channels of the sample_inputs_v2 step
+input_keys: [sst, sst_anom30d, grad_mag_sst, bottomT, sst_minus_bottomT, strat_0_100m, mlotst, sos_0m, grad_mag_sos, zos, adt, sla, okubo_weiss_geo, rossby_geo, cur_speed_0m, uo_0m, vo_0m, log10_CHL, grad_mag_log10_CHL, CHL_mean30d, log10_KD490, log10_npp, log10_chl_model_0m, o2_0m, no3_0m, VHM0, wind_speed, ekman_pumping, depth_m, slope_deg, dist_coast_km, dist_200m_isobath_km, log_ship_density]   # synced by sync_v2_configs
 static_layers: {}
 reward_normalize: "none"
 hiavi_plot_series: True

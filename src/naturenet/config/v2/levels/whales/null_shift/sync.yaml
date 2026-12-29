@@ -1,0 +1,10 @@
+# Environment level null_shift: n_states = K_level + 1 in this level's configs only.
+#   python -m naturenet.environment.sync_v2_configs patch -y config/v2/levels/whales/null_shift/sync.yaml
+env_meta_json: /data/nlahaye/NatureNet_Env/Copernicus/v2/whales/whales_env_meta.json
+class_mapper: /data/nlahaye/NatureNet/Blue_Whale_v2/levels/null_shift/env_clusters/final_env_maps__class_mapper.pkl
+invalid_state: absorbing
+sample_config: config/v2/environment/whales_sample_inputs_v2.yaml
+files:
+- config/v2/levels/whales/null_shift/reward_env_projection_hiql.yaml
+- config/v2/levels/whales/null_shift/hiavi_kfold_kin.yaml
+- config/v2/levels/whales/null_shift/hiql_scales_kin_k5.yaml

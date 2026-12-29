@@ -1,0 +1,22 @@
+# Environment level seascape: n_states = K_level + 1 in this level's configs only.
+#   python -m naturenet.environment.sync_v2_configs patch -y config/v2/levels/whales/seascape/sync.yaml
+env_meta_json: /data/nlahaye/NatureNet_Env/Copernicus/v2/whales/whales_env_meta.json
+class_mapper: /data/nlahaye/NatureNet/Blue_Whale_v2/levels/seascape/env_clusters/final_env_maps__class_mapper.pkl
+invalid_state: absorbing
+sample_config: config/v2/environment/whales_sample_inputs_v2.yaml
+files:
+- config/v2/levels/whales/seascape/abstract_env.yaml
+- config/v2/levels/whales/seascape/hiavi_kfold.yaml
+- config/v2/levels/whales/seascape/iavi_kfold.yaml
+- config/v2/levels/whales/seascape/swirl_kfold.yaml
+- config/v2/levels/whales/seascape/hiql_final.yaml
+- config/v2/levels/whales/seascape/reward_env_projection_hiql.yaml
+- config/v2/levels/whales/seascape/hiavi_kfold_kin.yaml
+- config/v2/levels/whales/seascape/hiql_scales_kin_k5.yaml
+- config/v2/levels/whales/seascape/hiql_kfold_kin.yaml
+- config/v2/levels/whales/seascape/swirl_kfold_kin.yaml
+- config/v2/levels/whales/seascape/hiql_final_kin.yaml
+- config/v2/levels/whales/seascape/swirl_final_kin.yaml
+- config/v2/levels/whales/seascape/reward_env_projection_swirl_kin.yaml
+- config/v2/levels/whales/seascape/reward_env_projection_swirl_kin_s1.yaml
+- config/v2/levels/whales/seascape/multiagent_kin_coupling.yaml
