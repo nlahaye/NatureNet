@@ -182,8 +182,10 @@ def find_map(pattern, year):
     return f[-1] if f else None
 
 
-def forest_maps(cfg, kind, year):
-    """Cell values of one map set for the steps that use it, then (``delete_maps``) remove the rasters."""
+def forest_maps(cfg, kind, year, only_unused=False):
+    """Cell values of one map set for the steps that use it, then (``delete_maps``) remove the rasters.
+
+    ``only_unused``: store the empty table when no step uses the map, so that it is not downloaded; else do nothing."""
     fo, g = cfg["forest"], grid_of(cfg)
     m, need = fo["maps"][kind], []
     out = os.path.join(cfg["out_dir"], "forest", f"{kind}_{year}.parquet")
@@ -196,6 +198,8 @@ def forest_maps(cfg, kind, year):
         need += [c, shifted(c, g, int(fo.get("placebo_rows", 40)))]
     cell = np.unique(np.concatenate(need))
     cell = cell[cell >= 0]
+    if only_unused and len(cell):
+        return
     paths = {k: find_map(p, year) for k, p in m["files"].items()}
     lost = [k for k, p in paths.items() if p is None]
     if lost and len(cell):
@@ -392,12 +396,17 @@ def main(argv=None):
     ap.add_argument("-y", "--yaml", required=True)
     ap.add_argument("--area", action="store_true")
     ap.add_argument("--maps", action="append", default=[], help="<kind>_<year>, e.g. cover_2004")
+    ap.add_argument("--unused", action="store_true", help="store empty tables for the forest maps no step uses; run before downloading")
     ap.add_argument("--group", action="append", default=[], choices=["forest", "seismic", "snow"])
     a = ap.parse_args(argv)
     with open(a.yaml) as f:
         cfg = yaml.safe_load(f)
     if a.area:
         area(cfg)
+    if a.unused:
+        for kind, m in cfg["forest"]["maps"].items():
+            for y in map_years(m):
+                forest_maps(cfg, kind, y, only_unused=True)
     for m in a.maps:
         kind, y = m.rsplit("_", 1)
         forest_maps(cfg, kind, int(y))

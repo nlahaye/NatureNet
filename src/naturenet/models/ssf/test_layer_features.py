@@ -61,6 +61,9 @@ def test_forest_uses_past_maps_placebo_and_deletes(cfg, tmp_path):
         lambert(tmp_path / f"con_{y}_x_crop.tif", lambda la, lo, y=y: (la - 53) * 10 + (y - 2000))
     cfg["forest"] = dict(placebo_rows=40, delete_maps=True, maps=dict(cover=dict(years=[2003, 2005], spread=["conifer"],
                          files=dict(conifer=str(tmp_path / "con_{year}_*_crop.tif")))))
+    (tmp_path / "c.yaml").write_text(json.dumps(cfg))
+    lf.main(["-y", str(tmp_path / "c.yaml"), "--unused"])                          # only the map no step uses is settled without a file
+    assert [p.name for p in (tmp_path / "layers" / "forest").iterdir()] == ["cover_2005.parquet"]
     lf.forest_maps(cfg, "cover", 2003)
     lf.forest_maps(cfg, "cover", 2004)
     lf.forest_maps(cfg, "cover", 2005)                                             # no step needs it: no file needed either
