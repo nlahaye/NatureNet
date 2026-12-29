@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.irl.mode_levels`: fits with different numbers of modes read together as levels of detail (nesting, readable modes, responses that
+  hold at every level). Reads `map_swirl` fits and, with `levels: {source: hmm}`, the HMM states of `layered_reward`.
+- `models.irl.environment_views`: rewards built on different descriptions of the environment (measured variables, sensor inputs, encoder
+  output, SIT-FUSE classes, k-means) read together: what each prefers, where they agree, what each adds and where it helps.
+- `models.ssf.layer_features`: forest (SCANFI, map of a year before the step), seismic-line and snow columns beside ring choice tables,
+  with a displaced placebo. `models.irl.added_layers`: which added groups stay, chosen on fitted and checked on new animals.
+- `models.irl.map_swirl`: `own_join`, `added_groups`, several `reuse_from` folders, `--fold`. Stored fits stay valid.
+- `models.irl.layered_reward`: marine rewards on top of an HMM (own route and style, ocean, navigation cues) and the number of
+  movement states, chosen with `map_swirl.choose_k`. `telemetry.navigation`, `telemetry.magnetic_field`, `telemetry.daily_light`.
+- `telemetry.rhythms`: `load_animals` is a function again; `daily_light`, `navigation` and `layered_reward` import it.
 - `drivers.collect_results`: `explode` also takes a list of records (the rhythm cycles table was empty).
 - `models.irl.map_swirl`: one habitat reward for all modes (`share_reward`), more than two modes (`grow`, `max_iter_more`, choice of
   their number), `k_of`, `reuse_from`, scoring on the animals of a second table (`new_animals`), `--model`. Stored fits stay valid.

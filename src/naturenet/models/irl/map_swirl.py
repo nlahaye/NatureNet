@@ -50,9 +50,15 @@ More modes, and what they are for (plan 16)::
                                           # at the same K = do the modes want different habitat?
     grow: true                            # K > 2: one more start, the K - 1 fit with its most used mode split in two
     max_iter_more: 600                    # iterations for K > 2
-    reuse_from: <fits folder>             # finished fits with the same settings are copied instead of refitted
+    reuse_from: <fits folder>             # or a list; finished fits with the same settings are copied instead of refitted
     k_of: {stay_rate: [1]}                # models with their own list instead of ``k``
     new_animals: <manifest>               # a second table with other animals: fit on all of ``manifest``, score only these
+
+Variables added later (plan 17)::
+
+    own_join: [layers_forest.parquet]     # files next to each choice table (keys stratum_id, alt_id), joined to that table
+    added_groups: [forest]                # a model that uses one of these is skipped while its columns are missing, and is
+                                          # fitted again when their values change; other fits are not touched
 """
 from __future__ import annotations
 
@@ -507,12 +513,18 @@ def published_fold(ch, cfg, test, K):
 # Runs
 # ---------------------------------------------------------------------------------------------------------------------------
 
-def add_animals(tab, manifest, edges_km):
+def join_own(tab, manifest, files):
+    """Columns from the files next to a choice table (keys stratum_id, alt_id)."""
+    d = os.path.dirname(manifest)
+    return join_tables(tab, [dict(path=os.path.join(d, f), keys=["stratum_id", "alt_id"]) for f in files or []])
+
+
+def add_animals(tab, manifest, edges_km, own=()):
     """The table with those of a second one below it, and the names of the added animals."""
     man = json.load(open(manifest))
     if list(man["ring_candidates"]["ring_edges_km"]) != list(edges_km):
         raise ValueError(f"{manifest} has other distance rings than the first table")
-    x = read_table(man["choices"])
+    x = join_own(read_table(man["choices"]), manifest, own)
     uids = set(x["uid"].astype(str))
     both = uids & set(tab["uid"].astype(str))
     if both:
@@ -525,9 +537,10 @@ def add_animals(tab, manifest, edges_km):
 def load(cfg):
     man = json.load(open(cfg["manifest"]))
     tab = read_table(cfg.get("choices") or man["choices"])
+    tab = join_own(tab, cfg["manifest"], cfg.get("own_join"))
     rc, uids = man["ring_candidates"], None
     if cfg.get("new_animals"):
-        tab, uids = add_animals(tab, cfg["new_animals"], rc["ring_edges_km"])
+        tab, uids = add_animals(tab, cfg["new_animals"], rc["ring_edges_km"], cfg.get("own_join"))
     tab = join_tables(tab, cfg.get("join"))
     req = cfg.get("require") or []
     lost = [c for c in req if c not in tab]
@@ -543,9 +556,22 @@ def load(cfg):
     return ch
 
 
+def added_columns(spec, cfg):
+    """Columns of the ``added_groups`` a model uses."""
+    out = set()
+    for g in set(cfg.get("added_groups") or []) & set(spec.get("reward") or []):
+        s = (cfg.get("groups") or {}).get(g) or []
+        out |= set(s) | (set(sum(map(list, s.values()), [])) if isinstance(s, dict) else set())
+    return sorted(out)
+
+
 def usable_models(ch, cfg):
     out = {}
     for name, s in cfg["models"].items():
+        lost = [c for c in added_columns(s, cfg) if c not in ch.tab or not ch.tab[c].notna().any()]
+        if lost:
+            print(f"WARNING: model {name} skipped: no values for {lost}")
+            continue
         lost = [c for c in s.get("classes") or [] if c not in ch.tab or not ch.tab[c].notna().any()]
         if lost:
             print(f"WARNING: model {name} skipped: no column {lost}")
@@ -554,13 +580,27 @@ def usable_models(ch, cfg):
     return out
 
 
+def _content(ch, cols):
+    """Sums of the added columns, so a fit is not reused after their values changed."""
+    if not cols:
+        return []
+    if not hasattr(ch, "sums"):
+        ch.sums = {}
+    for c in cols:
+        if c not in ch.sums:
+            v = ch.tab[c].to_numpy(float) if c in ch.tab else np.zeros(0)
+            f = np.isfinite(v)
+            ch.sums[c] = [int(f.sum()), f"{np.sum(v[f] * (1 + np.flatnonzero(f) % 97)):.6g}"]
+    return [[c, ch.sums[c]] for c in cols]
+
+
 def _key(ch, spec, cfg, extra):
     g = {k: (cfg.get("groups") or {}).get(k) for k in spec.get("reward") or []}
     x = ch.first[["stratum_id", "cell"]].to_numpy().sum(0).tolist()
     s = json.dumps([spec, g, extra, x, ch.n, cfg.get("switching"), cfg.get("n_folds"), cfg.get("seed"), cfg.get("l2_grid"), cfg.get("n_starts"),
                     cfg.get("max_iter"), sorted(cfg.get("require") or [])] + ([cfg["fold_by"]] if cfg.get("fold_by") else [])
                    + ([bool(cfg.get("grow")), cfg.get("max_iter_more")] if extra > 2 and (cfg.get("grow") or cfg.get("max_iter_more")) else [])
-                   + (["new_animals"] if cfg.get("new_animals") else []), sort_keys=True, default=str)
+                   + (["new_animals"] if cfg.get("new_animals") else []) + _content(ch, added_columns(spec, cfg)), sort_keys=True, default=str)
     return hashlib.sha1(s.encode()).hexdigest()[:16]
 
 
@@ -587,7 +627,7 @@ def one_mode_name(cfg, name, spec):
     return b, cfg["models"][b]
 
 
-def fit_all(cfg, K, force=False, ch=None, published=False, only=()):
+def fit_all(cfg, K, force=False, ch=None, published=False, only=(), only_folds=()):
     ch = ch or load(cfg)
     od = os.path.join(cfg["out_dir"], "fits")
     os.makedirs(od, exist_ok=True)
@@ -601,12 +641,16 @@ def fit_all(cfg, K, force=False, ch=None, published=False, only=()):
         if (only and name not in only) or (not published and K not in ks_of(cfg, name, spec, [K])):
             continue
         for f, test in enumerate(folds_of(ch, cfg)):
+            if only_folds and f not in only_folds:
+                continue
             p = os.path.join(od, f"{name}_k{K}_f{f}.npz")
             key = _key(ch, spec, cfg, K)
             if not force and _read(p, key) is not None:
                 continue
-            old = os.path.join(cfg.get("reuse_from") or "", os.path.basename(p))
-            if not force and cfg.get("reuse_from") and _read(old, key) is not None:
+            src = cfg.get("reuse_from") or []
+            olds = [os.path.join(d, os.path.basename(p)) for d in ([src] if isinstance(src, str) else src)]
+            old = None if force else next((o for o in olds if _read(o, key) is not None), None)
+            if old:
                 shutil.copyfile(old, p + ".tmp")
                 os.replace(p + ".tmp", p)
                 print(f"{name} k={K} fold {f}: copied from {old}")
@@ -775,6 +819,7 @@ def main(argv=None):
     ap.add_argument("-y", "--yaml", required=True)
     ap.add_argument("--k", type=int, action="append", default=[])
     ap.add_argument("--model", action="append", default=[], help="fit only these models (default: all)")
+    ap.add_argument("--fold", type=int, action="append", default=[], help="fit only these folds, to run folds side by side")
     ap.add_argument("--published", action="store_true")
     ap.add_argument("--summary", action="store_true")
     ap.add_argument("--force", action="store_true")
@@ -788,7 +833,7 @@ def main(argv=None):
         for K in (cfg.get("published") or {}).get("k", [1, 2]):
             fit_all(cfg, K, a.force, ch, published=True)
     for K in a.k:
-        fit_all(cfg, K, a.force, ch, only=a.model)
+        fit_all(cfg, K, a.force, ch, only=a.model, only_folds=a.fold)
     if a.summary and summarise(cfg, ch) is None:
         raise SystemExit(1)
 

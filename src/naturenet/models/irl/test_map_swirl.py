@@ -203,6 +203,43 @@ def test_shared_reward_more_modes_and_new_animals(world, tmp_path, capsys):
     assert set(p[p["by"] == "animal"]["value"]) == {"a05", "a06", "a07"}
 
 
+def test_added_groups_folds_and_two_sources(world, tmp_path, capsys):
+    """Plan 17: columns beside the table, models without their columns, new values, folds side by side, reuse from two folders."""
+    import yaml
+    o, tr, lay, _, grid = world
+    tab, info = build(tr, grid, o["ring_edges_km"], 2.5, 4)
+    r, c = tab["cell"].to_numpy() // grid.nx, tab["cell"].to_numpy() % grid.nx
+    tab["hill"] = lay["hill"][r, c]
+    tab["alt_id"] = tab.groupby("stratum_id").cumcount()
+    tab.to_parquet(tmp_path / "t.parquet", index=False)
+    (tmp_path / "m.json").write_text(json.dumps(dict(choices=str(tmp_path / "t.parquet"), ring_candidates=info)))
+    mv = ["ring"]
+    plain = dict(manifest=str(tmp_path / "m.json"), groups=dict(env=["hill"]), switching=["hill"], n_folds=2, l2_grid=[10], n_starts=1, max_iter=10,
+                 models=dict(base=dict(move=mv, reward=["env"])), k=[1, 2], bootstrap=dict(n=50), out_dir=str(tmp_path / "a"))
+    more = dict(plain, own_join=["layers_x.parquet"], added_groups=["x", "x_env"], groups=dict(env=["hill"], x=["fo"], x_env={"hill": ["fo"]}),
+                models=dict(plain["models"], plus=dict(move=mv, reward=["env", "x", "x_env"]), plus_one=dict(move=mv, reward=["env", "x", "x_env"], share_reward="plus")),
+                reuse_from=[str(tmp_path / "none"), str(tmp_path / "a" / "fits")], out_dir=str(tmp_path / "b"))
+
+    def go(cfg, *arg):
+        (tmp_path / "c.yaml").write_text(yaml.safe_dump(cfg))
+        ms.main(["-y", str(tmp_path / "c.yaml"), *arg])
+        return capsys.readouterr().out
+    go(plain, "--k", "1", "--fold", "1")
+    assert [p.name for p in (tmp_path / "a" / "fits").iterdir()] == ["base_k1_f1.npz"]
+    go(plain, "--k", "1", "--fold", "0")
+    out = go(more, "--k", "1")
+    assert out.count("copied from") == 2 and "model plus skipped" in out and "model plus_one skipped" in out
+    x = tab[["stratum_id", "alt_id"]].assign(fo=lay["forest"][r, c].astype("float32"))
+    x.to_parquet(tmp_path / "layers_x.parquet", index=False)
+    out = go(more, "--k", "1", "--k", "2", "--summary")
+    s = json.load(open(tmp_path / "b" / "small_swirl_summary.json"))
+    assert "skipped" not in out and "base k=1" not in out and {"plus_k1", "plus_k2", "plus_one_k2"} <= set(s["models"])
+    assert s["models"]["plus_k1"]["logp_total"] > s["models"]["base_k1"]["logp_total"]
+    x.assign(fo=x["fo"] * 2).to_parquet(tmp_path / "layers_x.parquet", index=False)
+    out = go(more, "--k", "1")
+    assert "plus k=1 fold 0: held-out" in out and "base k=1" not in out             # only the models with the changed values
+
+
 def test_tied_parameters_and_matching():
     sh = (3, 2, 4, (5,), 1)
     ix = ms.tie_index(sh)
