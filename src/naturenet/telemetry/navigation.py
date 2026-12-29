@@ -359,7 +359,7 @@ def compass(cfg):
 
         P = {"declination": decl(0), "great_circle": gc, "sunset": turn(ss - ss[start])}
         if name == "homeward":
-            b = bearing(lat, lon, d["home_lat"], d["home_lon"])
+            b = np.asarray(bearing(lat, lon, d["home_lat"], d["home_lon"]), float)
             P["home_direction"] = turn(b - b[start])
             ok &= np.abs(P["home_direction"]) < 90
         i = np.flatnonzero(ok)
