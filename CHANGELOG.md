@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.irl.destination_reward refine`: continues fits that did not converge (saving their state as they go) and tries more
+  planning discounts; `simulate` redoes only models whose fit changed; `summary --suffix`. First fits are kept in `first/`.
 - `models.irl.destination_reward`: why simulated trips drift. A one-step reward, a seasonal destination learned from other animals,
   planning through the season, one reward per movement state (map-based SWIRL) and free action values (HIQL-style), all on the same
   steps, cells and movement states; scored on the next step and on where animals are after set numbers of days.

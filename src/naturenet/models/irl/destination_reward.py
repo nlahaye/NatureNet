@@ -3,7 +3,8 @@ Where do animals head? One-step rewards, a seasonal destination, planning ahead 
 
     python -m naturenet.models.irl.destination_reward fit      -y destination.yaml --states 4 --split animal --fold 0 [--model swirl]
     python -m naturenet.models.irl.destination_reward simulate -y destination.yaml --states 4 --split animal --fold 0
-    python -m naturenet.models.irl.destination_reward summary  -y destination.yaml
+    python -m naturenet.models.irl.destination_reward summary  -y destination.yaml [--suffix _refined]
+    python -m naturenet.models.irl.destination_reward refine   -y destination.yaml --states 4 --split animal --fold 0 [--model hiql]
 
 Every model starts from the movement states (HMM with K states, layered_reward hmm) of the same fold and has to add to them:
 
@@ -37,12 +38,20 @@ of the day, without any movement model: a model that does not beat it knows noth
 the error builds up along the way and does not come from single steps.
 
 Every finished model is a file, so an interrupted job continues where it stopped.
+
+refine   continues fits that did not converge (``refine.models``) and tries more discounts (``refine.gammas``) for the planning
+         models, after ``fit``. A model with its own modes starts from its ``start`` model as it is then, so it follows a new discount
+         of planning_destination; with the same discount it continues where it stopped. Long fits save their state every
+         ``refine.save_every`` iterations and go on from there after an interruption. The first fits are kept in ``first/``, what changed
+         in ``refined/<model>.json``. ``simulate`` then redoes only the models whose fit is newer than their simulated trips.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import shutil
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -484,7 +493,10 @@ class Model:
         g2 = torch.autograd.grad(up, z, grad_outputs=gl)[0]
         return float(f.detach()), (gz + g2).double().cpu().numpy()
 
-    def fit(self, idx, z0=None):
+    def fit(self, idx, z0=None, x0=None, most=None, every=None, state=None):
+        """z0: start (own modes: the parameters of the start model; else a reward in the original units); x0: own modes, where to
+        go on from. every / state: save (x, iterations, value at the last stop) to the file ``state`` every ``every`` iterations
+        and go on from it when it exists."""
         d = self.prepare(idx)
         if self.size == 0:
             return np.zeros(0), dict(converged=True, iterations=0, nll=self.loss_empty(d))
@@ -493,19 +505,34 @@ class Model:
             start = torch.as_tensor(z0[:self.n], dtype=torch.float32, device=self.P.dev)[None]
             x = np.zeros(self.size)
             x[:self.K * self.n] = np.tile(z0[:self.n], self.K)
+            if x0 is not None:
+                x = np.array(x0, float)
         else:
             self.curvature(d)
             x = np.zeros(self.size) if z0 is None else np.linalg.solve(self.C.double().cpu().numpy(), z0)
-        it, ok, v = 0, False, np.inf
-        most = int(self.P.c.get("max_iter", 400))
+        it, ok, v, f = 0, False, np.inf, np.inf
+        most = int(most or self.P.c.get("max_iter", 400))
+        if state and os.path.exists(state):
+            q = np.load(state)
+            if q["x"].shape == x.shape and float(q["gamma"]) == self.gamma:
+                x, it, v = q["x"], int(q["iterations"]), float(q["at_stop"])
+                print(f"  going on from {it} iterations", flush=True)
         while it < most:                                          # restarted until a restart gains nothing (sums are single precision)
-            o = minimize(self.loss, x, args=(d, start), jac=True, method="L-BFGS-B", options=dict(maxiter=most - it, maxcor=20, ftol=1e-8, gtol=1e-5))
+            lim = min(most - it, int(every or most))
+            o = minimize(self.loss, x, args=(d, start), jac=True, method="L-BFGS-B", options=dict(maxiter=lim, maxcor=20, ftol=1e-8, gtol=1e-5))
             it += max(int(o.nit), 1)
-            gain, x, v = v - float(o.fun), o.x, float(o.fun)
-            if gain < 1e-5:
-                ok = True
+            x, f = o.x, float(o.fun)
+            stopped = int(o.nit) < lim or not every
+            if stopped:
+                gain, v = v - f, f
+                if gain < 1e-5:
+                    ok = True
+            if state:
+                save(state, x=x, iterations=it, at_stop=v, gamma=self.gamma)
+                print(f"  {it} iterations: {-f:.5f}", flush=True)
+            if ok:
                 break
-        return x, dict(converged=ok, iterations=it, nll=v)
+        return x, dict(converged=ok, iterations=it, nll=f)
 
     def loss_empty(self, d):
         return -float((self.score(np.zeros(0), d)[0] * d["w"]).sum() / d["w"].sum())
@@ -555,16 +582,14 @@ def fit(cfg, k, split, fold, only=None):
         print(f"exists: all models in {od}")
         return
     P = Problem(cfg, k, split, fold)
-    info = P.s.iloc[P.te][["ctx", "uid", "group_id", "trip_year", "trip_day", "pm"]].rename(columns=dict(ctx="stratum_id", group_id="group"))
-    same = P.s.iloc[P.tr][["group_id", "pm"]].astype(str).agg("|".join, axis=1).unique()
-    info["same_type"] = P.s.iloc[P.te][["group_id", "pm"]].astype(str).agg("|".join, axis=1).isin(set(same)).to_numpy()
+    info = test_info(P)
     print(f"{k} states, {split} fold {fold}: {len(P.tr)} training steps with copies, {len(P.te)} test steps; {P.W} cells, "
           f"{len(P.keys)} map groups x {P.nb} days", flush=True)
     for name, spec in todo.items():
         p = os.path.join(od, name)
         if os.path.exists(p + ".parquet"):
             continue
-        g, best, th0, note = [float(x) for x in spec.get("gammas", [0])], None, None, ""
+        g, best, th0, note, t0 = [float(x) for x in spec.get("gammas", [0])], None, None, "", time.time()
         if spec.get("modes") == "own":                            # starts at the one-reward model of the same terms
             q = np.load(os.path.join(od, spec["start"] + ".npz"))
             m = Model(P, spec, float(q["gamma"]), q["scale"])
@@ -579,26 +604,105 @@ def fit(cfg, k, split, fold, only=None):
                 if best is None or rep["nll"] < best[0]:
                     best = (rep["nll"], m, x, rep)
         _, m, x, rep = best
-        if not rep["converged"]:
-            print(f"WARNING: {name} did not converge in {rep['iterations']} iterations")
-        d = m.prepare(P.te)
-        lp, no, ea, pr = (v.cpu().numpy() for v in m.score(x, d))
-        o = info.loc[d["idx"]].copy()
-        t = P.s.iloc[d["idx"]]
-        e = P.cand[torch.as_tensor(d["idx"]), P.obs[torch.as_tensor(d["idx"])]].numpy()
-        o["north_km"], o["east_km"] = no, ea
-        o["north_seen"], o["east_seen"] = (P.lat[e] - t["lat"]) * 111.2, (P.lon[e] - t["lon"]) * 111.2 * np.cos(np.radians(t["lat"]))
-        o = o.assign(model=name, logp=lp, fold=fold, gamma=m.gamma, converged=rep["converged"])
-        if m.own:
-            for i in range(P.K):
-                o[f"mode{i}"] = pr[:, i].astype(np.float32)
-        th = m.unpack(torch.as_tensor(x, dtype=torch.float32, device=P.dev))["th"].cpu().numpy() if len(x) else np.zeros((1, 0))
-        save(p + ".npz", z=x, scale=m.C.cpu().numpy(), gamma=m.gamma, theta=th, converged=rep["converged"],
-             names=np.array((["move:dist", "move:log_dist", "move:cos_turn", "move:dist:prev", "move:log_dist:prev", "move:cos_turn:prev"][:m.nm]
-                             + m.names + m.pn), dtype=str))
-        o.to_parquet(p + ".tmp", index=False)
-        os.replace(p + ".tmp", p + ".parquet")
-        print(f"{name}: held out {lp.mean():.4f} per step, g {m.gamma:g}, {rep['iterations']} iterations;{note}", flush=True)
+        lp = write(P, od, name, m, x, rep, info, fold)
+        print(f"{name}: held out {lp:.4f} per step, g {m.gamma:g}, {rep['iterations']} iterations, {(time.time() - t0) / 60:.0f} min;{note}",
+              flush=True)
+
+
+def test_info(P):
+    info = P.s.iloc[P.te][["ctx", "uid", "group_id", "trip_year", "trip_day", "pm"]].rename(columns=dict(ctx="stratum_id", group_id="group"))
+    same = P.s.iloc[P.tr][["group_id", "pm"]].astype(str).agg("|".join, axis=1).unique()
+    info["same_type"] = P.s.iloc[P.te][["group_id", "pm"]].astype(str).agg("|".join, axis=1).isin(set(same)).to_numpy()
+    return info
+
+
+def write(P, od, name, m, x, rep, info, fold):
+    """Scores of the test steps (<name>.parquet) and the fit (<name>.npz); returns the mean held-out log score."""
+    p = os.path.join(od, name)
+    if not rep["converged"]:
+        print(f"WARNING: {name} did not converge in {rep['iterations']} iterations")
+    d = m.prepare(P.te)
+    lp, no, ea, pr = (v.cpu().numpy() for v in m.score(x, d))
+    o = info.loc[d["idx"]].copy()
+    t = P.s.iloc[d["idx"]]
+    e = P.cand[torch.as_tensor(d["idx"]), P.obs[torch.as_tensor(d["idx"])]].numpy()
+    o["north_km"], o["east_km"] = no, ea
+    o["north_seen"], o["east_seen"] = (P.lat[e] - t["lat"]) * 111.2, (P.lon[e] - t["lon"]) * 111.2 * np.cos(np.radians(t["lat"]))
+    o = o.assign(model=name, logp=lp, fold=fold, gamma=m.gamma, converged=rep["converged"])
+    if m.own:
+        for i in range(P.K):
+            o[f"mode{i}"] = pr[:, i].astype(np.float32)
+    th = m.unpack(torch.as_tensor(x, dtype=torch.float32, device=P.dev))["th"].cpu().numpy() if len(x) else np.zeros((1, 0))
+    save(p + ".npz", z=x, scale=m.C.cpu().numpy(), gamma=m.gamma, theta=th, converged=rep["converged"], train_nll=rep["nll"],
+         names=np.array((["move:dist", "move:log_dist", "move:cos_turn", "move:dist:prev", "move:log_dist:prev", "move:cos_turn:prev"][:m.nm]
+                         + m.names + m.pn), dtype=str))
+    o.to_parquet(p + ".tmp", index=False)
+    os.replace(p + ".tmp", p + ".parquet")
+    return float(lp.mean())
+
+
+def refine(cfg, k, split, fold, only=None):
+    """Continue fits that did not converge and try more discounts; see the module notes."""
+    c, od = cfg["destination"], model_dir(cfg, k, split, fold)
+    r, sp = c.get("refine") or {}, specs(cfg, split)
+    todo = [n for n in r.get("models", []) if n in sp and (only is None or n == only)]
+    if not todo:
+        raise SystemExit(f"STOP: nothing to refine for {split}" + (f" called {only}" if only else ""))
+    rd, first = os.path.join(od, "refined"), os.path.join(od, "first")
+    todo = [n for n in todo if not os.path.exists(os.path.join(rd, n + ".json"))]
+    if not todo:
+        print(f"exists: refined models in {rd}")
+        return
+    need = [n for n in todo if not os.path.exists(os.path.join(od, n + ".npz"))]
+    need += [sp[n]["start"] for n in todo if sp[n].get("modes") == "own" and not os.path.exists(os.path.join(od, sp[n]["start"] + ".npz"))]
+    if need:
+        raise SystemExit(f"STOP: not fitted yet: {sorted(set(need))} (stage fit)")
+    os.makedirs(rd, exist_ok=True)
+    os.makedirs(first, exist_ok=True)
+    P = Problem(cfg, k, split, fold)
+    info, extra, every = test_info(P), [float(g) for g in r.get("gammas", [])], int(r.get("save_every", 50))
+    for name in todo:
+        spec, p, t0 = sp[name], os.path.join(od, name), time.time()
+        for e in (".npz", ".parquet"):                            # the first fit is kept once
+            if not os.path.exists(os.path.join(first, name + e)):
+                shutil.copy2(p + e, os.path.join(first, name + e))
+        q = np.load(os.path.join(first, name + ".npz"))
+        g0 = float(q["gamma"])
+        before = dict(gamma=g0, converged=bool(q["converged"]), logp=float(pd.read_parquet(os.path.join(first, name + ".parquet"), columns=["logp"])["logp"].mean()))
+        if spec.get("modes") == "own":
+            s = np.load(os.path.join(od, spec["start"] + ".npz"))
+            m = Model(P, spec, float(s["gamma"]), s["scale"])
+            same = float(s["gamma"]) == g0 and q["scale"].shape == s["scale"].shape and np.allclose(q["scale"], s["scale"])
+            how = "continued" if same else f"refitted from {spec['start']} at g {float(s['gamma']):g}"
+            x, rep = m.fit(P.tr, s["z"], q["z"] if same else None, int(r.get("max_iter", 1500)), every, os.path.join(rd, name + ".state.npz"))
+            new = True
+        else:                                                     # one reward: more discounts, warm-started; kept only when better
+            m0 = Model(P, spec, g0, q["scale"])
+            d = m0.prepare(P.tr)
+            nll0 = float(q["train_nll"]) if "train_nll" in q.files else m0.loss(q["z"], d, None)[0]
+            del d
+            th0 = m0.C.double().cpu().numpy() @ q["z"]
+            best, how = (nll0, m0, q["z"], dict(converged=bool(q["converged"]), iterations=0, nll=nll0)), "kept"
+            tried = {float(v) for v in spec.get("gammas", [0])}
+            for gm in [v for v in extra if v not in tried]:
+                m = Model(P, spec, gm)
+                x, rep = m.fit(P.tr, th0)
+                print(f"  {name} g {gm:g}: training {-rep['nll']:.4f} (g {g0:g}: {-nll0:.4f})", flush=True)
+                if rep["nll"] < best[0]:
+                    best, how = (rep["nll"], m, x, rep), f"g {gm:g} better than g {g0:g}"
+            _, m, x, rep = best
+            new = how != "kept"
+        lp = write(P, od, name, m, x, rep, info, fold) if new else before["logp"]
+        out = dict(model=name, states=k, split=split, fold=fold, how=how, before=before,
+                   after=dict(gamma=m.gamma, converged=bool(rep["converged"]), logp=lp, iterations=int(rep["iterations"])),
+                   minutes=round((time.time() - t0) / 60, 1), created=now_utc())
+        with open(os.path.join(rd, name + ".json.tmp"), "w") as f:
+            json.dump(out, f, indent=1)
+        os.replace(os.path.join(rd, name + ".json.tmp"), os.path.join(rd, name + ".json"))
+        if os.path.exists(os.path.join(rd, name + ".state.npz")):
+            os.remove(os.path.join(rd, name + ".state.npz"))
+        print(f"{name}: {how}; held out {before['logp']:.4f} -> {lp:.4f}, converged {before['converged']} -> {rep['converged']}, "
+              f"{out['minutes']:.0f} min", flush=True)
 
 
 # ---------------------------------------------------------------- simulated trips
@@ -745,26 +849,43 @@ def judge(P, path, trips, days, routes):
 
 def simulate(cfg, k, split, fold):
     od, c = model_dir(cfg, k, split, fold), cfg["destination"]
-    done = os.path.join(od, "simulated.parquet")
+    done, rec = os.path.join(od, "simulated.parquet"), os.path.join(od, "simulated.json")
     names = [n for n, m in specs(cfg, split).items() if m.get("simulate", True)]
-    if os.path.exists(done):
-        have = set(pd.read_parquet(done, columns=["model"])["model"])
-        if set(names) <= have:
-            print(f"exists: {done}")
-            return
-    miss = [n for n in names if not os.path.exists(os.path.join(od, n + ".parquet"))]
+    miss = [n for n in names if not os.path.exists(os.path.join(od, n + ".npz"))]
     if miss:
         print(f"WARNING: not fitted yet, left out: {miss}")
+    fits = {n: os.path.getmtime(os.path.join(od, n + ".npz")) for n in names if n not in miss}
+    old, seen = None, {}
+    if os.path.exists(done):
+        old = pd.read_parquet(done)
+        if os.path.exists(rec):
+            with open(rec) as f:
+                seen = json.load(f)
+        else:                                                     # simulated before this record existed
+            t = os.path.getmtime(done)
+            seen = {n: v for n, v in fits.items() if v <= t}
+        seen = {n: v for n, v in seen.items() if n in set(old["model"])}
+    redo = [n for n in fits if seen.get(n) != fits[n]]
+    if not redo and old is not None:
+        print(f"exists: {done}")
+        with open(rec + ".tmp", "w") as f:
+            json.dump(fits, f)
+        os.replace(rec + ".tmp", rec)
+        return
+    print(f"simulating {redo}", flush=True)
     P = Problem(cfg, k, split, fold)
     trips = stretches(P, int(c["simulate"]["min_steps"]))
     if not trips:
         raise SystemExit("STOP: no trip with enough unbroken steps")
     n, days, seed = int(c["simulate"]["n"]), c["simulate"]["days"], 100 * fold + int(cfg.get("seed", 0))
     routes = P.personal("route_own") if split == "repeat" else None
-    out = [judge(P, crowd(P, trips, n, seed), trips, days, routes).assign(model="crowd_map")]
-    for name in names:
-        if name in miss:
-            continue
+    if old is not None and "crowd_map" in set(old["model"]):
+        out = [old[~old["model"].isin(redo)].drop(columns="fold")]
+    else:
+        out = [judge(P, crowd(P, trips, n, seed), trips, days, routes).assign(model="crowd_map")]
+        if old is not None:
+            out.append(old[~old["model"].isin(redo + ["crowd_map"])].drop(columns="fold"))
+    for name in redo:
         q = np.load(os.path.join(od, name + ".npz"))
         m = Model(P, specs(cfg, split)[name], float(q["gamma"]), q["scale"])
         out.append(judge(P, walk(P, m, q["z"], trips, n, seed), trips, days, routes).assign(model=name))
@@ -773,6 +894,9 @@ def simulate(cfg, k, split, fold):
               + f"; latitude {a.loc[a['day'] == 0, 'lat_error'].mean():+.1f}", flush=True)
     pd.concat(out, ignore_index=True).assign(fold=fold).to_parquet(done + ".tmp", index=False)
     os.replace(done + ".tmp", done)
+    with open(rec + ".tmp", "w") as f:
+        json.dump(fits, f)
+    os.replace(rec + ".tmp", rec)
 
 
 # ---------------------------------------------------------------- report
@@ -784,7 +908,7 @@ def interval(v, group, n, seed=0):
     return g["sum"].sum() / g["size"].sum(), *np.quantile(b, [.025, .975])
 
 
-def summary(cfg):
+def summary(cfg, suffix=""):
     c, n = cfg["destination"], int((cfg.get("bootstrap") or {}).get("n", 2000))
     least, out, bias, step, unfinished = float(cfg.get("min_gain", 1e-3)), [], [], [], []
     seen = {}
@@ -835,7 +959,23 @@ def summary(cfg):
     od = c["out_dir"]
     t, b, s = pd.DataFrame(out), pd.DataFrame(bias), pd.DataFrame(step)
     for name, x in (("gains", t), ("places", b), ("models", s)):
-        x.to_csv(os.path.join(od, f"{name}.csv"), index=False, float_format="%.5f")
+        x.to_csv(os.path.join(od, f"{name}{suffix}.csv"), index=False, float_format="%.5f")
+    rf = []
+    for k in c["states"]:
+        for split in c["splits"]:
+            for f in range(int(cfg["splits"][split]["folds"])):
+                d = os.path.join(model_dir(cfg, k, split, f), "refined")
+                for j in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+                    if j.endswith(".json"):
+                        with open(os.path.join(d, j)) as h:
+                            q = json.load(h)
+                        rf.append(dict({x: q[x] for x in ("model", "states", "split", "fold", "how", "minutes")},
+                                       **{f"{w}_{x}": q[w][x] for w in ("before", "after") for x in ("gamma", "converged", "logp")}))
+    if rf:
+        rf = pd.DataFrame(rf)
+        rf.to_csv(os.path.join(od, f"refine_changes{suffix}.csv"), index=False, float_format="%.5f")
+        print(rf.groupby(["model", "states"]).agg(converged=("after_converged", "mean"), logp_before=("before_logp", "mean"),
+                                                   logp_after=("after_logp", "mean"), minutes=("minutes", "mean")).round(4).to_string())
     nk, v = len(c["states"]), {}
     for (split, a, r, sub, what), h in seen.items():
         v[f"{split}, {sub}: {a} over {r}, {what}"] = dict(
@@ -846,7 +986,7 @@ def summary(cfg):
         for (k, split, m), x in b.groupby(["states", "split", "model"]):
             r = x[x["day"].isin([0, 30, 60])]
             fixed.setdefault(f"{split}, {m}", {})[str(k)] = bool((r["lat_error"].abs() <= float(c.get("max_lat_error", 1.0))).all())
-    p = os.path.join(od, "destination_summary.json")
+    p = os.path.join(od, f"destination_summary{suffix}.json")
     with open(p + ".tmp", "w") as f:
         json.dump(dict(results=v, latitude_within_limit=fixed, unfinished=unfinished, max_lat_error=c.get("max_lat_error", 1.0), min_gain=least,
                        created=now_utc(), code_versions=code_versions()), f, indent=1)
@@ -872,12 +1012,13 @@ def load(path):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("stage", choices=["fit", "simulate", "summary"])
+    ap.add_argument("stage", choices=["fit", "refine", "simulate", "summary"])
     ap.add_argument("-y", "--yaml", required=True)
     ap.add_argument("--states", type=int, default=3)
     ap.add_argument("--split", default="animal")
     ap.add_argument("--fold", type=int, default=0)
-    ap.add_argument("--model", help="fit: only this model")
+    ap.add_argument("--model", help="fit, refine: only this model")
+    ap.add_argument("--suffix", default="", help="summary: added to the names of the tables")
     a = ap.parse_args(argv)
     cfg = load(a.yaml)
     if os.environ.get("OMP_NUM_THREADS"):
@@ -885,10 +1026,12 @@ def main(argv=None):
     os.makedirs(cfg["destination"]["out_dir"], exist_ok=True)
     if a.stage == "fit":
         fit(cfg, a.states, a.split, a.fold, a.model)
+    elif a.stage == "refine":
+        refine(cfg, a.states, a.split, a.fold, a.model)
     elif a.stage == "simulate":
         simulate(cfg, a.states, a.split, a.fold)
     else:
-        summary(cfg)
+        summary(cfg, a.suffix)
 
 
 if __name__ == "__main__":
