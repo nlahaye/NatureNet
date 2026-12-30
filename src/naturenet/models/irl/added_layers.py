@@ -15,6 +15,7 @@ Config::
     groups: [forest, seismic, snow]                   # model of a set = its groups in this order joined by "_", then suffix
     base: base_shared_k2
     suffix: _shared_k2
+    prefix: ""                                        # put before the group names (e.g. forest_ when forest is in the base)
     placebo: elsewhere_shared_k2
     extra: [[base_shared_k2, measured_familiar_k2]]   # other comparisons to report
     bootstrap: {n: 1000, seed: 0}
@@ -34,7 +35,7 @@ from naturenet.models.ssf.run_choice_benchmark import grouped_bootstrap_gain
 
 
 def name_of(cfg, groups):
-    return "_".join(g for g in cfg["groups"] if g in groups) + cfg["suffix"] if groups else cfg["base"]
+    return cfg.get("prefix", "") + "_".join(g for g in cfg["groups"] if g in groups) + cfg["suffix"] if groups else cfg["base"]
 
 
 def compare(sc, a, b, bt):

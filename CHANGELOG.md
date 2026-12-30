@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `telemetry.migration_timing`: when animals shift range (migrant or resident per animal-year, departure and arrival in spring and
+  autumn, from displacement and from elevation), Daymet snow-off and first snow and NDVI green-up at the ranges and along the route,
+  timing models (calendar, snow, green-up, both) left out one animal at a time, tracking of snow across years, partial migration,
+  and wolves beside caribou. `known` is a gate on simulated animals with known dates.
+- `models.ssf.line_paths`: seismic lines along the straight path of each used and drawn step (near, along, crossing), the same with
+  dated lines only and with lines moved north (placebo); `--speed`: speed on and off lines per mode and season.
+  `layer_features --group paths` writes them beside the choice tables.
+- `models.irl.map_swirl`: model terms for reading model types as lenses: `constant_switching` (HMM step selection), `start_from`
+  (two modes from a one-mode fit, each with its own reward), `plan` (value of the next moves among the drawn cells), `actions`
+  (map-free values per direction, place and season), `net` (small network on the measured variables), and `switching` per model.
+  Stored fits stay valid. `models.irl.lenses`: questions stated in advance, each lens against a simpler one, on fitted and new animals,
+  where each lens sees more, and whether lenses with modes group the same steps. `added_layers`: optional `prefix`.
 - `models.irl.destination_reward refine`: continues fits that did not converge (saving their state as they go) and tries more
   planning discounts; `simulate` redoes only models whose fit changed; `summary --suffix`. First fits are kept in `first/`.
 - `models.irl.destination_reward`: why simulated trips drift. A one-step reward, a seasonal destination learned from other animals,

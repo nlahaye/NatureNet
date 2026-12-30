@@ -72,7 +72,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from naturenet.models.ssf.ring_candidates import N_SECTORS
+from naturenet.models.ssf.ring_candidates import KM_PER_DEG, N_SECTORS
 from naturenet.models.ssf.run_choice_benchmark import group_folds, grouped_bootstrap_gain, join_tables, read_table
 
 MIN_GAIN = 0.001
@@ -233,11 +233,22 @@ def _jax():
     return jax, jax.numpy
 
 
+def _extra(sh):
+    """((name, shape per mode), ...) of the optional terms, and (steps, discount) of planning or None."""
+    return (sh[5] if len(sh) > 5 else ()), (sh[6] if len(sh) > 6 else None)
+
+
+def mode_keys(sh):
+    """Names of the parameter blocks that belong to each mode, in their order in the flat vector."""
+    return ["move", "w"] + [f"c{j}" for j in range(len(sh[3]))] + [n for n, _ in _extra(sh)[0]]
+
+
 def _parts(theta, sh):
-    """Flat vector -> dict of arrays; sh = (K, P, F, class sizes, U)."""
-    K, P, F, nc, U = sh
+    """Flat vector -> dict of arrays; sh = (K, P, F, class sizes, U[, extra terms, planning])."""
+    K, P, F, nc, U = sh[:5]
     out, i = {}, 0
     for k, s in [("move", (K, P)), ("w", (K, F))] + [(f"c{j}", (K, n)) for j, n in enumerate(nc)] + \
+            [(n, (K,) + tuple(e)) for n, e in _extra(sh)[0]] + \
             ([("pi", (K,)), ("A", (K, K)), ("S", (K, U))] if K > 1 else []):
         n = int(np.prod(s))
         out[k] = theta[i:i + n].reshape(s)
@@ -246,26 +257,44 @@ def _parts(theta, sh):
 
 
 def n_params(sh):
-    K, P, F, nc, U = sh
-    return K * (P + F + sum(nc)) + ((K + K * K + K * U) if K > 1 else 0)
+    K, P, F, nc, U = sh[:5]
+    ex = sum(int(np.prod(e)) for _, e in _extra(sh)[0])
+    return K * (P + F + sum(nc) + ex) + ((K + K * K + K * U) if K > 1 else 0)
 
 
 def _emissions(p, d, sh):
     """(n, K) log p(bin) and log p(cell | bin)."""
     jax, jnp = _jax()
-    K, P, F, nc, U = sh
+    K, P, F, nc, U = sh[:5]
+    extra, plan = _extra(sh)
     n, B, m = d["open"].shape + (d["mask"].shape[1] // d["open"].shape[1],)
     eb, ec = [], []
+    lse = jax.scipy.special.logsumexp
     for k in range(K):
         r = jnp.zeros(d["mask"].shape[:1] + (d["mask"].shape[1] + 1,), jnp.float32)
         if F:
             r = r + d["X"] @ p["w"][k].astype(jnp.float32)
+        if "net_in" in p:                                   # flexible reward: a small network on the same variables, added
+            h = jnp.tanh(d["X"] @ p["net_in"][k].astype(jnp.float32) + p["net_bias"][k].astype(jnp.float32))
+            r = r + h @ p["net_out"][k].astype(jnp.float32)
         for j in range(len(nc)):
             r = r + jnp.concatenate([jnp.zeros(1), p[f"c{j}"][k]]).astype(jnp.float32)[d["cls"][j]]
         neg = jnp.float32(-1e9)
+        if plan is not None:                                # value of the moves after this one, over the drawn cells around each cell
+            steps, g = plan
+            nb, ok = d["nb"], d["nb_ok"]
+            cnt_nb = jnp.maximum(ok.sum(2), 1).astype(jnp.float32)
+            ii = jnp.arange(r.shape[0])[:, None, None]
+            V = jnp.zeros_like(r)
+            for _ in range(int(steps)):
+                z = jnp.where(ok, (r + jnp.float32(g) * V)[ii, nb], neg)
+                V = jnp.where(ok.any(2), lse(z, axis=2) - jnp.log(cnt_nb), 0.0)
+            r = r + jnp.float32(g) * V
         alt = jnp.where(d["mask"], r[:, 1:], neg).reshape(n, B, m)
         cnt = jnp.maximum(d["mask"].reshape(n, B, m).sum(2), 1)
         u = d["M"] @ p["move"][k].astype(jnp.float32) + jax.scipy.special.logsumexp(alt, axis=2) - jnp.log(cnt.astype(jnp.float32))
+        if "act" in p:                                      # map-free action values by place and season (HIQL-style)
+            u = u + p["act"][k].astype(jnp.float32)[d["act_i"]][:, d["act_dir"]]
         u = jnp.where(d["open"], u, neg)
         eb.append(u[jnp.arange(n), d["bin"]] - jax.scipy.special.logsumexp(u, axis=1))
         riv = jnp.where(d["rival"], r[:, 1:], neg)
@@ -299,7 +328,8 @@ def _objective(theta, d, sh, l2):
     p, _ = _parts(theta, sh)
     eb, ec = _emissions(p, d, sh)
     _, lt, _ = _filter(p, eb, ec, d, sh[0])
-    pen = L2_MOVE * jnp.sum(p["move"] ** 2) + l2 * (jnp.sum(p["w"] ** 2) + sum(jnp.sum(p[f"c{j}"] ** 2) for j in range(len(sh[3]))))
+    pen = L2_MOVE * jnp.sum(p["move"] ** 2) + l2 * (jnp.sum(p["w"] ** 2) + sum(jnp.sum(p[f"c{j}"] ** 2) for j in range(len(sh[3])))
+                                                   + sum(jnp.sum(p[n] ** 2) for n, _ in _extra(sh)[0]))
     if sh[0] > 1:
         eye = jnp.eye(sh[0])
         pen = pen + jnp.sum(p["S"] ** 2) + 0.1 * jnp.sum((p["A"] - 3.0 * eye) ** 2) + 0.1 * jnp.sum(p["pi"] ** 2)
@@ -320,7 +350,7 @@ def _value_grad():
 
 def tie_index(sh):
     """Position of every parameter in the vector of free ones when all modes share the reward (measured and class terms)."""
-    K, P, F, nc, _ = sh
+    K, P, F, nc, _ = sh[:5]
     ix, i, free = np.arange(n_params(sh)), K * P, K * P
     for n in (F, *nc):
         ix[i:i + K * n] = np.tile(np.arange(free, free + n), K)
@@ -342,6 +372,71 @@ def minimise(theta0, d, sh, l2, max_iter, tied=None):
     return r.x[ix], float(r.fun)
 
 
+def switch_spec(spec, cfg):
+    """(columns, use prev_stay) that move the switching. ``constant_switching``: none (fixed switching rates, as an HMM step selection)."""
+    if spec.get("constant_switching"):
+        return [], False
+    return spec.get("switching", cfg.get("switching")), not spec.get("slow_days")
+
+
+def extra_shapes(spec, F):
+    """Shapes of the optional terms per mode: map-free action values (``actions``) and a small network (``net``)."""
+    out = []
+    if spec.get("actions"):
+        out.append(("act", (int(spec["actions"].get("places", 8)) * 4, 1 + N_SECTORS)))
+    if spec.get("net") and F:
+        h = int(spec["net"].get("hidden", 16))
+        out += [("net_in", (F, h)), ("net_bias", (h,)), ("net_out", (h,))]
+    return tuple(out)
+
+
+def plan_of(spec):
+    """(steps, discount) of looking ahead, or None. Discount 0 is the one-step reward."""
+    p = spec.get("plan")
+    if not p or not float(p.get("discount", 0)):
+        return None
+    return int(p.get("steps", 3)), float(p["discount"])
+
+
+def actions(ch, opt, train):
+    """(n,) place-season of each step and (B,) direction of each bin (0 = stay, then the sectors). Places: k-means of the training starts."""
+    from scipy.cluster.vq import kmeans2
+    f = ch.first
+    xy = np.c_[f["lat_start"].to_numpy(float), f["lon_start"].to_numpy(float) * np.cos(np.deg2rad(f["lat_start"].to_numpy(float)))]
+    P = int(opt.get("places", 8))
+    tr = xy[train]
+    cen, _ = kmeans2(tr[np.random.default_rng(int(opt.get("seed", 0))).permutation(len(tr))], P, minit="++", seed=int(opt.get("seed", 0)))
+    place = np.argmin(((xy[:, None] - cen[None]) ** 2).sum(2), 1)
+    season = (pd.DatetimeIndex(f["time_start"]).month.to_numpy() % 12) // 3              # DJF, MAM, JJA, SON
+    return (place * 4 + season).astype(np.int32), np.r_[0, np.tile(np.arange(N_SECTORS) + 1, ch.R)].astype(np.int32)
+
+
+def neighbours(ch, opt, train):
+    """(n, C, J) the drawn cells of the same step that are nearest each cell and within reach (itself included), and the reach in km.
+    Looking ahead uses only these cells: an approximation of the next move from each cell, not a full map."""
+    J = int(opt.get("neighbours", 12))
+    km = lambda la, lo, la0: np.stack([la * KM_PER_DEG, lo * KM_PER_DEG * np.cos(np.deg2rad(la0))], -1)
+    la, lo = ch.tab["latitude"].to_numpy(float), ch.tab["longitude"].to_numpy(float)
+    ok = ch.row >= 0
+    la0 = ch.first["lat_start"].to_numpy(float)[:, None]
+    P = np.where(ok[..., None], km(la[ch.row], lo[ch.row], la0), np.nan)
+    reach = opt.get("reach_km", "auto")
+    if reach == "auto":                                                   # the median used step that moved
+        s = np.hypot(*(P[:, 0] - km(la0[:, 0], ch.first["lon_start"].to_numpy(float), la0[:, 0])).T)
+        s = s[train & (s > 1e-3)]
+        reach = float(np.median(s)) if len(s) else float(ch.edges[-1])
+    J = min(J, ch.C)
+    nb, good = np.zeros((ch.n, ch.C, J), np.int32), np.zeros((ch.n, ch.C, J), bool)
+    for a in range(0, ch.n, 256):
+        q = P[a:a + 256]
+        d = np.sqrt(((q[:, :, None] - q[:, None]) ** 2).sum(-1))
+        d = np.where(np.isfinite(d), d, np.inf)
+        i = np.argsort(d, 2, kind="stable")[:, :, :J]
+        nb[a:a + 256], good[a:a + 256] = i, np.take_along_axis(d, i, 2) <= reach
+    good &= ok[..., None]
+    return nb, good, float(reach)
+
+
 class Problem:
     """One model on one training set: arrays, shapes, fitting and scoring."""
 
@@ -353,17 +448,36 @@ class Problem:
         X, self.stats = ch.reward_array(self.cols, train)
         cls, self.vals = ch.class_array(cn)
         M = np.concatenate([ch.move[t] for t in spec["move"]], 2)
-        U, self.switch_names = ch.switching(spec.get("switching", cfg.get("switching")), train, not spec.get("slow_days"))
+        sw_names, stayed = switch_spec(spec, cfg)
+        U, self.switch_names = ch.switching(sw_names, train, stayed)
         self.lead = next((j for j, (f, c) in enumerate(self.cols) if f == spec.get("order_by") and c is None), None)
         self.d = dict(X=jnp.asarray(X), cls=[jnp.asarray(c) for c in cls], M=jnp.asarray(M), U=jnp.asarray(U), mask=jnp.asarray(ch.mask),
                       open=jnp.asarray(ch.open), rival=jnp.asarray(ch.rival), bin=jnp.asarray(ch.bin), start=jnp.asarray(ch.start))
         self.sh = (K, M.shape[2], len(self.cols), tuple(len(v) for v in self.vals), U.shape[1])
+        ex, plan = extra_shapes(spec, len(self.cols)), plan_of(spec)
+        if ex or plan:
+            self.sh = self.sh + (ex, plan)
+        if spec.get("actions"):
+            ai, ad = actions(ch, spec["actions"], train)
+            self.d.update(act_i=jnp.asarray(ai), act_dir=jnp.asarray(ad))
+        if plan:
+            nb, ok, self.reach_km = neighbours(ch, spec["plan"], train)
+            self.d.update(nb=jnp.asarray(nb), nb_ok=jnp.asarray(ok))
         if spec.get("slow_days"):
             st, hold = ch.slow(spec["slow_days"])
             self.d.update(start=jnp.asarray(st), hold=jnp.asarray(hold))
         self.move_names = sum((ch.move_names[t] for t in spec["move"]), [])
-        self.has_reward = bool(self.cols or cn)
+        self.has_reward = bool(self.cols or cn or ex)
         self.tied = tie_index(self.sh) if spec.get("share_reward") and K > 1 else None
+
+    def zeros(self, seed=0):
+        """Starting vector: zeros, except the input weights of a network (with zeros it would never move)."""
+        th = np.zeros(n_params(self.sh))
+        if "net_in" in dict(_extra(self.sh)[0]):
+            p, _ = _parts(th, self.sh)
+            p["net_in"] = np.random.default_rng(seed).normal(0, 0.5 / np.sqrt(max(self.sh[2], 1)), p["net_in"].shape)
+            th = np.concatenate([np.asarray(p[a]).ravel() for a in p])
+        return th
 
     def fit(self, train, l2, theta0, max_iter):
         d = dict(self.d, weight=np.asarray(train, float))
@@ -380,10 +494,10 @@ class Problem:
     def start_from_one(self, theta1, seed):
         """Two or more modes from a one-mode fit: same reward plus noise, the first mode stays more and the last less."""
         rng = np.random.default_rng(seed)
-        K, P, F, nc, U = self.sh
+        K, P, F, nc, U = self.sh[:5]
         p1, _ = _parts(np.asarray(theta1), (1,) + self.sh[1:])
         out = []
-        for k in ["move", "w"] + [f"c{j}" for j in range(len(nc))]:
+        for k in mode_keys(self.sh):
             x = np.repeat(p1[k], K, 0)
             if k == "move":
                 nr = self.ch.R
@@ -409,7 +523,7 @@ class Problem:
         for i, s in ((j, -0.5), (self.K - 1, 0.5)):
             q["move"][i, :nr] += s
             for a in q:
-                if a == "w" or (a[0] == "c" and a[1:].isdigit()):
+                if a == "w" or (a[0] == "c" and a[1:].isdigit()) or a in dict(_extra(self.sh)[0]):
                     q[a][i] = q[a][i] * (1 + rng.normal(0, 0.3, q[a][i].shape)) + rng.normal(0, 0.05, q[a][i].shape)
         return np.concatenate([q[a].ravel() for a in p])
 
@@ -422,7 +536,7 @@ class Problem:
         for k in range(self.K if self.lead is None else 0):
             q = {a: (b[k:k + 1] if a not in ("A", "S", "pi") else b) for a, b in p.items()}
             sh1 = (1,) + self.sh[1:]
-            th = np.concatenate([q[a].ravel() for a in ["move", "w"] + [f"c{j}" for j in range(len(self.sh[3]))]])
+            th = np.concatenate([q[a].ravel() for a in mode_keys(self.sh)])
             d0 = dict(self.d, bin=np.zeros(self.ch.n, int))
             stay.append(float(np.exp(np.asarray(_value_grad()["m"](th, d0, sh1)[0]))[train].mean()))
         o = np.argsort(stay)[::-1]
@@ -449,12 +563,12 @@ def fit_fold(ch, spec, cfg, test, K, one=None, fewer=None):
         if pr.has_reward and len(grid) > 1:
             u = sorted(set(ch.fold[train]))
             hold = np.isin(ch.fold, list(np.random.default_rng(int(cfg.get("seed", 0)) + 1).permutation(u)[:max(1, len(u) // 4)]))
-            th = np.zeros(n_params(pr.sh))
+            th = pr.zeros(int(cfg.get("seed", 0)))
             for g in sorted(grid, reverse=True):                          # strong to weak, each started from the one before
                 th, _ = pr.fit(train & ~hold, g, th, it)
                 inner[g] = float(pr.score(th)[1][train & hold].mean())
             l2 = max(inner, key=inner.get)
-        th, obj = pr.fit(train, l2, np.zeros(n_params(pr.sh)), it)
+        th, obj = pr.fit(train, l2, pr.zeros(int(cfg.get("seed", 0))), it)
         res = dict(l2=l2, inner=inner)
     else:
         l2, best, seed = float(one["l2"]), (None, np.inf), 100 * int(cfg.get("seed", 0))
@@ -614,16 +728,18 @@ def _read(p, key):
 def ks_of(cfg, name, spec, ks=None):
     """Numbers of modes of one model: ``k``, or its own list in ``k_of``. One mode with a shared reward is the plain model."""
     ks = (cfg.get("k_of") or {}).get(name) or ks or cfg.get("k", [1, 2])
-    return [k for k in ks if k > 1 or not spec.get("share_reward")]
+    return [k for k in ks if k > 1 or not (spec.get("share_reward") or spec.get("start_from"))]
 
 
 def one_mode_name(cfg, name, spec):
-    """(name, spec) of the model whose one-mode fit starts this one: itself, or the one it shares the reward design with."""
-    b = spec.get("share_reward")
+    """(name, spec) of the model whose one-mode fit starts this one: itself, or the one it shares the reward design with
+    (``share_reward``), or the one-mode model it only starts from, each mode then with its own reward (``start_from``)."""
+    b = spec.get("share_reward") or spec.get("start_from")
     if not b:
         return name, spec
-    if b not in cfg["models"] or {k: v for k, v in spec.items() if k != "share_reward"} != cfg["models"][b]:
-        raise ValueError(f"model {name}: share_reward must name a model with the same terms")
+    skip = ("share_reward", "start_from", "switching", "constant_switching")   # how modes switch does not matter with one mode
+    if b not in cfg["models"] or {k: v for k, v in spec.items() if k not in skip} != {k: v for k, v in cfg["models"][b].items() if k not in skip[2:]}:
+        raise ValueError(f"model {name}: share_reward / start_from must name a model with the same terms")
     return b, cfg["models"][b]
 
 
@@ -799,12 +915,15 @@ def coefficients(ch, cfg, od):
         cols = ch.features(cfg.get("groups") or {}, spec.get("reward"))
         mv = sum((ch.move_names[t] for t in spec["move"]), [])
         _, vals = ch.class_array(spec.get("classes"))
-        sw = [c for c in spec.get("switching", cfg.get("switching")) or [] if c in ch.tab] + ([] if spec.get("slow_days") else ["prev_stay"])
+        names, stayed = switch_spec(spec, cfg)
+        sw = [c for c in names or [] if c in ch.tab] + (["prev_stay"] if stayed else [])
         for K in ks_of(cfg, name, spec):
             rs = [_read(os.path.join(od, "fits", f"{name}_k{K}_f{f}.npz"), _key(ch, spec, cfg, K)) for f in range(len(folds))]
             if any(r is None for r in rs):
                 continue
-            ps = [_parts(r["theta"], (K, len(mv), len(cols), tuple(len(v) for v in vals), len(sw)))[0] for r in rs]
+            sh = (K, len(mv), len(cols), tuple(len(v) for v in vals), len(sw))
+            ex, plan = extra_shapes(spec, len(cols)), plan_of(spec)
+            ps = [_parts(r["theta"], sh + ((ex, plan) if ex or plan else ()))[0] for r in rs]
             for part, names in (("move", mv), ("w", [f if c is None else f"{f}_x_{c}" for f, c in cols])) + ((("S", sw),) if K > 1 else ()):
                 v = np.stack([p[part] for p in ps])
                 rows += [dict(model=name, k=K, mode=k, part={"move": "movement", "w": "reward", "S": "switch_into"}[part], term=n,

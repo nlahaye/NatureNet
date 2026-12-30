@@ -6,6 +6,7 @@ Forest, seismic-line and snow columns for ring choice tables on map cells.
     python -m naturenet.models.ssf.layer_features -y <config> --group forest       # columns next to every choice table
     python -m naturenet.models.ssf.layer_features -y <config> --group seismic
     python -m naturenet.models.ssf.layer_features -y <config> --group snow
+    python -m naturenet.models.ssf.layer_features -y <config> --group paths      # lines along the straight path of each step (line_paths)
 
 ``--group`` writes ``layers_<group>.parquet`` (keys stratum_id, alt_id) and ``layers_<group>.json`` beside each table in
 ``manifests``. ``map_swirl`` reads them with ``own_join``. The choice tables themselves are not changed.
@@ -248,8 +249,9 @@ def forest_group(cfg):
 
 # --- seismic lines ------------------------------------------------------------------------------------------------------
 
-def read_lines(cfg):
-    """(lon, lat, km) of short pieces of every line once, the tiles that were downloaded, and the line length per year."""
+def read_lines(cfg, detail=False):
+    """(lon, lat, km) of short pieces of every line once, the tiles that were downloaded, and the line length per year.
+    ``detail``: three more columns per piece, its east and north direction (unit vector) and the year in ``date_field`` (0 = none)."""
     o = cfg["seismic"]
     xs, seen, tiles, dates, dup = [], set(), {}, {}, 0
     for sid in o["sources"]:
@@ -263,6 +265,8 @@ def read_lines(cfg):
                     continue
                 seen.add((sid, oid))
                 km = 0.0
+                y = str((prop or {}).get(o.get("date_field")) or "")[:4]
+                y = int(y) if y.isdigit() and int(y) > 1900 else 0
                 for xy in parts:
                     a = np.asarray(xy, float)
                     if len(a) < 2:
@@ -272,12 +276,14 @@ def read_lines(cfg):
                     n = np.maximum(1, np.ceil(s / 0.025).astype(int))
                     j = np.repeat(np.arange(len(s)), n)
                     w = (np.arange(len(j)) - np.repeat(np.cumsum(n) - n, n) + 0.5) / n[j]
-                    xs.append(np.c_[b[j] + (e - b)[j] * w[:, None], s[j] / n[j]])
+                    piece = np.c_[b[j] + (e - b)[j] * w[:, None], s[j] / n[j]]
+                    if detail:
+                        dx, dy = (e[:, 0] - b[:, 0]) * KM * np.cos(np.deg2rad(b[:, 1])), (e[:, 1] - b[:, 1]) * KM
+                        piece = np.c_[piece, (dx / np.maximum(s, 1e-9))[j], (dy / np.maximum(s, 1e-9))[j], np.full(len(j), y)]
+                    xs.append(piece)
                     km += float(s.sum())
-                y = str((prop or {}).get(o.get("date_field")) or "")[:4]
-                y = int(y) if y.isdigit() and int(y) > 1900 else 0
                 dates[y] = dates.get(y, 0.0) + km
-    return (np.concatenate(xs) if xs else np.zeros((0, 3))), tiles, dates, dict(n_lines=len(seen), n_repeated=dup)
+    return (np.concatenate(xs) if xs else np.zeros((0, 6 if detail else 3))), tiles, dates, dict(n_lines=len(seen), n_repeated=dup)
 
 
 def inside_boxes(lon, lat, boxes, deg):
@@ -397,7 +403,7 @@ def main(argv=None):
     ap.add_argument("--area", action="store_true")
     ap.add_argument("--maps", action="append", default=[], help="<kind>_<year>, e.g. cover_2004")
     ap.add_argument("--unused", action="store_true", help="store empty tables for the forest maps no step uses; run before downloading")
-    ap.add_argument("--group", action="append", default=[], choices=["forest", "seismic", "snow"])
+    ap.add_argument("--group", action="append", default=[], choices=["forest", "seismic", "snow", "paths"])
     a = ap.parse_args(argv)
     with open(a.yaml) as f:
         cfg = yaml.safe_load(f)
@@ -411,7 +417,11 @@ def main(argv=None):
         kind, y = m.rsplit("_", 1)
         forest_maps(cfg, kind, int(y))
     for n in a.group:
-        dict(forest=forest_group, seismic=seismic_group, snow=snow_group)[n](cfg)
+        if n == "paths":
+            from naturenet.models.ssf.line_paths import path_group
+            path_group(cfg)
+        else:
+            dict(forest=forest_group, seismic=seismic_group, snow=snow_group)[n](cfg)
 
 
 if __name__ == "__main__":
