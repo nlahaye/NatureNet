@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `map_swirl` look-ahead (`plan`) weighs each next move among the drawn cells by the mode's own distance, turn (heading into the
+  cell) and time terms, as in the marine grid check; `plan.kernel: false` keeps the older flat look-ahead without heading.
 - `telemetry.migration_timing`: when animals shift range (migrant or resident per animal-year, departure and arrival in spring and
   autumn, from displacement and from elevation), Daymet snow-off and first snow and NDVI green-up at the ranges and along the route,
   timing models (calendar, snow, green-up, both) left out one animal at a time, tracking of snow across years, partial migration,

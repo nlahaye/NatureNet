@@ -59,6 +59,17 @@ Variables added later (plan 17)::
     own_join: [layers_forest.parquet]     # files next to each choice table (keys stratum_id, alt_id), joined to that table
     added_groups: [forest]                # a model that uses one of these is skipped while its columns are missing, and is
                                           # fitted again when their values change; other fits are not touched
+
+Terms for reading model types as lenses (plan 21)::
+
+    constant_switching: true              # fixed switching rates (HMM step selection)
+    start_from: measured                  # two modes from that one-mode fit, each with its own reward
+    switching: [dark, ..., sn_here]       # this model's own switching columns
+    plan: {discount: 0.5, steps: 3, neighbours: 12, reach_km: auto}   # plus the value of the next moves among the drawn cells,
+                                          # weighted by the mode's own distance, turn (heading into the cell) and time terms;
+                                          # kernel: false = every neighbour the same and no heading (the older flat look-ahead)
+    actions: {places: 8}                  # map-free values per direction and staying, per place and season
+    net: {hidden: 16}                     # a small network on the measured variables, added to the linear reward
 """
 from __future__ import annotations
 
@@ -281,14 +292,18 @@ def _emissions(p, d, sh):
             r = r + jnp.concatenate([jnp.zeros(1), p[f"c{j}"][k]]).astype(jnp.float32)[d["cls"][j]]
         neg = jnp.float32(-1e9)
         if plan is not None:                                # value of the moves after this one, over the drawn cells around each cell
-            steps, g = plan
+            steps, g = plan[:2]
             nb, ok = d["nb"], d["nb_ok"]
-            cnt_nb = jnp.maximum(ok.sum(2), 1).astype(jnp.float32)
             ii = jnp.arange(r.shape[0])[:, None, None]
+            if len(plan) > 2 and plan[2]:                   # next moves weighted by this mode's movement terms (with heading)
+                lw = jnp.where(ok, _next_logw(p["move"][k].astype(jnp.float32), d, plan[2]), neg)
+                lw = lw - lse(lw, axis=2, keepdims=True)
+            else:                                           # flat: every neighbour the same, no heading
+                lw = jnp.broadcast_to(-jnp.log(jnp.maximum(ok.sum(2), 1).astype(jnp.float32))[:, :, None], ok.shape)
             V = jnp.zeros_like(r)
             for _ in range(int(steps)):
-                z = jnp.where(ok, (r + jnp.float32(g) * V)[ii, nb], neg)
-                V = jnp.where(ok.any(2), lse(z, axis=2) - jnp.log(cnt_nb), 0.0)
+                z = jnp.where(ok, (r + jnp.float32(g) * V)[ii, nb] + lw, neg)
+                V = jnp.where(ok.any(2), lse(z, axis=2), 0.0)
             r = r + jnp.float32(g) * V
         alt = jnp.where(d["mask"], r[:, 1:], neg).reshape(n, B, m)
         cnt = jnp.maximum(d["mask"].reshape(n, B, m).sum(2), 1)
@@ -391,11 +406,13 @@ def extra_shapes(spec, F):
 
 
 def plan_of(spec):
-    """(steps, discount) of looking ahead, or None. Discount 0 is the one-step reward."""
+    """(steps, discount, movement terms) of looking ahead, or None. Discount 0 is the one-step reward. The next moves are weighted
+    by the mode's own movement terms (distance ring, turn from the heading into the cell, time), unless ``kernel: false``: then all
+    neighbours count the same and the look-ahead has no heading (the older, flat version, kept as a contrast)."""
     p = spec.get("plan")
     if not p or not float(p.get("discount", 0)):
         return None
-    return int(p.get("steps", 3)), float(p["discount"])
+    return int(p.get("steps", 3)), float(p["discount"]), (tuple(spec.get("move") or ()) if p.get("kernel", True) else ())
 
 
 def actions(ch, opt, train):
@@ -411,18 +428,82 @@ def actions(ch, opt, train):
     return (place * 4 + season).astype(np.int32), np.r_[0, np.tile(np.arange(N_SECTORS) + 1, ch.R)].astype(np.int32)
 
 
+def _cell_km(ch):
+    """(n, C, 2) km north and east of every drawn cell and (n, 2) of the start of each step, around the start latitude."""
+    km = lambda la, lo, la0: np.stack([la * KM_PER_DEG, lo * KM_PER_DEG * np.cos(np.deg2rad(la0))], -1)
+    la, lo = ch.tab["latitude"].to_numpy(float), ch.tab["longitude"].to_numpy(float)
+    la0 = ch.first["lat_start"].to_numpy(float)
+    P = np.where((ch.row >= 0)[..., None], km(la[ch.row], lo[ch.row], la0[:, None]), np.nan)
+    return P, km(la0, ch.first["lon_start"].to_numpy(float), la0)
+
+
+NEXT_TERMS = ("ring", "persistence", "time", "clock")
+
+
+def next_moves(ch, nb, terms):
+    """Geometry of the move from each drawn cell to each of its neighbours, in the layout of ``Choices._movement``: distance ring
+    (-1 = the same cell), cosines of the turn from the heading into the cell, and per cell whether it is the start cell (a stay)
+    and log km from the start. Later moves keep the heading of the first (from the start), an approximation."""
+    bad = set(terms) - set(NEXT_TERMS)
+    if bad:
+        raise ValueError(f"looking ahead with the movement terms: unknown terms {sorted(bad)}")
+    P, S = _cell_km(ch)
+    cell = ch.tab["cell"].to_numpy()
+    cl = np.where(ch.row >= 0, cell[np.maximum(ch.row, 0)], -1)
+    v = P - S[:, None]
+    stay = cl == cl[:, 1:2]                                                  # column 1 is the stay alternative (start cell)
+    head = np.arctan2(v[..., 1], v[..., 0])
+    ii = np.arange(ch.n)[:, None, None]
+    w = P[ii, nb] - P[:, :, None]
+    dist = np.hypot(w[..., 0], w[..., 1])
+    go = cl[ii, nb] != cl[:, :, None]
+    ring = np.clip(np.searchsorted(ch.edges, np.nan_to_num(dist), side="right") - 1, 0, ch.R - 1)
+    da = np.arctan2(w[..., 1], w[..., 0]) - head[:, :, None]
+    f = ch.first
+    out = dict(nm_ring=np.where(go, ring, -1).astype(np.int32), nm_cos=np.nan_to_num(np.cos(da)).astype(np.float32),
+               nm_cos2=np.nan_to_num(np.cos(2 * da)).astype(np.float32), nm_ps=stay.astype(np.float32),
+               nm_lp=np.log(np.clip(np.nan_to_num(np.hypot(v[..., 0], v[..., 1])), 0.05, None)).astype(np.float32),
+               nm_mid=np.log((ch.edges[:-1] + ch.edges[1:]) / 2).astype(np.float32))
+    for t, cs in (("time", ("dark", "season_sin", "season_cos")), ("clock", ("solar_sin24", "solar_cos24", "solar_sin12", "solar_cos12", "moon_dark"))):
+        c = [x for x in cs if x in f]
+        out[f"nm_{t}"] = np.stack([f[x].to_numpy(float) for x in c], 1).astype(np.float32) if c else np.zeros((ch.n, 0), np.float32)
+    return out
+
+
+def _next_logw(th, d, terms):
+    """(n, C, J) log weight of each next move under one mode's movement parameters ``th`` (the terms of ``next_moves``)."""
+    _, jnp = _jax()
+    go = (d["nm_ring"] >= 0).astype(jnp.float32)
+    st = 1 - go
+    r = jnp.maximum(d["nm_ring"], 0)
+    mid = d["nm_mid"][r] * go
+    ps, lp = d["nm_ps"][:, :, None], d["nm_lp"][:, :, None]
+    out, i = jnp.zeros(d["nm_ring"].shape, jnp.float32), 0
+    for t in terms:
+        if t == "ring":
+            R = d["nm_mid"].shape[0]
+            out, i = out + th[i:i + R][r] * go, i + R
+        elif t == "persistence":
+            a = d["nm_cos"] * go * (1 - ps)
+            out = out + th[i] * a + th[i + 1] * d["nm_cos2"] * go * (1 - ps) + th[i + 2] * a * lp + th[i + 3] * st * ps + th[i + 4] * st * lp \
+                + th[i + 5] * mid * lp
+            i += 6
+        else:
+            x = d[f"nm_{t}"]
+            for q in range(x.shape[1]):
+                out, i = out + (th[i] * st + th[i + 1] * mid) * x[:, q][:, None, None], i + 2
+    return out
+
+
 def neighbours(ch, opt, train):
     """(n, C, J) the drawn cells of the same step that are nearest each cell and within reach (itself included), and the reach in km.
     Looking ahead uses only these cells: an approximation of the next move from each cell, not a full map."""
     J = int(opt.get("neighbours", 12))
-    km = lambda la, lo, la0: np.stack([la * KM_PER_DEG, lo * KM_PER_DEG * np.cos(np.deg2rad(la0))], -1)
-    la, lo = ch.tab["latitude"].to_numpy(float), ch.tab["longitude"].to_numpy(float)
     ok = ch.row >= 0
-    la0 = ch.first["lat_start"].to_numpy(float)[:, None]
-    P = np.where(ok[..., None], km(la[ch.row], lo[ch.row], la0), np.nan)
+    P, S0 = _cell_km(ch)
     reach = opt.get("reach_km", "auto")
     if reach == "auto":                                                   # the median used step that moved
-        s = np.hypot(*(P[:, 0] - km(la0[:, 0], ch.first["lon_start"].to_numpy(float), la0[:, 0])).T)
+        s = np.hypot(*(P[:, 0] - S0).T)
         s = s[train & (s > 1e-3)]
         reach = float(np.median(s)) if len(s) else float(ch.edges[-1])
     J = min(J, ch.C)
@@ -463,6 +544,8 @@ class Problem:
         if plan:
             nb, ok, self.reach_km = neighbours(ch, spec["plan"], train)
             self.d.update(nb=jnp.asarray(nb), nb_ok=jnp.asarray(ok))
+            if plan[2]:
+                self.d.update({k: jnp.asarray(v) for k, v in next_moves(ch, nb, plan[2]).items()})
         if spec.get("slow_days"):
             st, hold = ch.slow(spec["slow_days"])
             self.d.update(start=jnp.asarray(st), hold=jnp.asarray(hold))

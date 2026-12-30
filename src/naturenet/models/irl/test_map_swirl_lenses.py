@@ -53,7 +53,7 @@ def test_bins_still_sum_to_one_with_every_term(ch):
 
 
 def test_lookahead_matches_a_direct_sum(ch):
-    spec = dict(move=["ring"], reward=["env"], plan=dict(discount=0.5, steps=2, neighbours=5, reach_km=1.0))
+    spec = dict(move=["ring"], reward=["env"], plan=dict(discount=0.5, steps=2, neighbours=5, reach_km=1.0, kernel=False))
     pr = ms.Problem(ch, spec, CFG, np.ones(ch.n, bool), 1)
     th = np.random.default_rng(2).normal(0, 0.5, ms.n_params(pr.sh))
     p, _ = ms._parts(th, pr.sh)
@@ -120,3 +120,57 @@ def test_start_from_uses_the_one_mode_fit_without_tying(ch):
     assert ms.Problem(ch, b, CFG, np.ones(ch.n, bool), 2).tied is None
     with pytest.raises(ValueError):
         ms.one_mode_name(cfg, "c", dict(b, reward=["other"]))
+
+
+def test_movement_weighted_lookahead_is_flat_without_movement_and_matches_a_direct_sum(ch):
+    spec = dict(move=["ring", "persistence", "time"], reward=["env"], plan=dict(discount=0.5, steps=2, neighbours=5, reach_km=1.0))
+    pr = ms.Problem(ch, spec, CFG, np.ones(ch.n, bool), 1)
+    flat = ms.Problem(ch, dict(spec, plan=dict(spec["plan"], kernel=False)), CFG, np.ones(ch.n, bool), 1)
+    assert pr.sh[6][2] == ("ring", "persistence", "time") and flat.sh[6][2] == ()
+    rng = np.random.default_rng(3)
+    th = rng.normal(0, 0.5, ms.n_params(pr.sh))
+    p, _ = ms._parts(th, pr.sh)
+    p["move"][:] = 0                                       # no movement terms: every neighbour weighs the same
+    assert np.allclose(_em(pr, th)[1], _em(flat, th)[1], atol=1e-4)
+    th = rng.normal(0, 0.5, ms.n_params(pr.sh))
+    p, _ = ms._parts(th, pr.sh)
+    d = {k: np.asarray(v) for k, v in pr.d.items()}
+    i, mv = 17, p["move"][0]
+    R = ch.R
+    nb, ok = d["nb"][i], d["nb_ok"][i]
+    go = d["nm_ring"][i] >= 0
+    ps, lp = d["nm_ps"][i][:, None], d["nm_lp"][i][:, None]
+    mid = np.where(go, d["nm_mid"][np.maximum(d["nm_ring"][i], 0)], 0)
+    a = d["nm_cos"][i] * go * (1 - ps)
+    lw = np.where(go, mv[:R][np.maximum(d["nm_ring"][i], 0)], 0) + mv[R] * a + mv[R + 1] * d["nm_cos2"][i] * go * (1 - ps) \
+        + mv[R + 2] * a * lp + mv[R + 3] * (~go) * ps + mv[R + 4] * (~go) * lp + mv[R + 5] * mid * lp
+    j = R + 6
+    for q in range(d["nm_time"].shape[1]):
+        lw = lw + (mv[j] * (~go) + mv[j + 1] * mid) * d["nm_time"][i, q]
+        j += 2
+    lw = np.where(ok, lw, -np.inf)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lw = lw - np.log(np.exp(lw).sum(1, keepdims=True))
+    r = d["X"][i] @ p["w"][0]
+    V = np.zeros_like(r)
+    for _ in range(2):
+        z = np.where(ok, (r + 0.5 * V)[nb] + lw, -np.inf)
+        V = np.where(ok.any(1), np.log(np.exp(z).sum(1)), 0)
+    q = r + 0.5 * V
+    ec = _em(pr, th)[1]
+    assert np.isclose(ec[i, 0], q[0] - np.log(np.exp(q[0]) + np.exp(q[1:][ch.rival[i]]).sum()), atol=1e-3)
+
+
+def test_next_moves_geometry(ch):
+    spec = dict(move=["ring", "persistence"], reward=["env"], plan=dict(discount=0.5, steps=1, neighbours=4, reach_km=1.0))
+    pr = ms.Problem(ch, spec, CFG, np.ones(ch.n, bool), 1)
+    d = {k: np.asarray(v) for k, v in pr.d.items()}
+    cell = ch.tab["cell"].to_numpy()
+    v = ch.row >= 0
+    own = d["nb"][:, :, 0] == np.arange(ch.C)[None]          # nearest neighbour of a drawn cell is itself: a stay, no ring
+    assert (d["nm_ring"][:, :, 0][v & own] == -1).all()
+    st = cell[np.maximum(ch.row, 0)] == cell[np.maximum(ch.row[:, 1:2], 0)]
+    assert np.array_equal(d["nm_ps"][v] == 1, st[v]) and (d["nm_ring"] < ch.R).all()
+    assert np.all(np.abs(d["nm_cos"]) <= 1 + 1e-6)
+    with pytest.raises(ValueError):
+        ms.next_moves(ch, d["nb"], ("ring", "unknown"))
