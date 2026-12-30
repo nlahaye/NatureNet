@@ -43,6 +43,7 @@ Config (added to the yaml of the fits)::
       named: [elevation, slope, ...]
       n_boot: 1000
       n_shifts: 50
+      out_dir: ...                             # optional; default the out_dir of the fits
 
 Writes ``environment_views.json``, ``environment_view_{prefers,agree,where,classes}.csv`` and ``figures/environment_views.png``.
 """
@@ -248,7 +249,7 @@ def picture(names, named, P, A, stands, path):
 
 def read(cfg):
     vc, ch = cfg["views"], ms.load(cfg)
-    nb, ns, seed, od = int(vc.get("n_boot", 1000)), int(vc.get("n_shifts", 50)), int(cfg.get("seed", 0)), cfg["out_dir"]
+    nb, ns, seed, od = int(vc.get("n_boot", 1000)), int(vc.get("n_shifts", 50)), int(cfg.get("seed", 0)), vc.get("out_dir") or cfg["out_dir"]
     folds, uid, w = ms.folds_of(ch, cfg), ch.uid, draws(ch.uid, nb, seed)
     base, meas = vc.get("movement", "movement"), vc.get("measured", "measured")
 

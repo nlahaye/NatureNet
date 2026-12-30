@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.ssf.step_views`: continuous views of the environment and of the decision context beside step-selection choice tables
+  (`layers_views.parquet`, joined with map_swirl `own_join`), as the marine `cell_views` on drawn cells: mean along the straight
+  path (`pa_`), front size (`fr_`), gradient along the move (`up_`), closeness to the decayed mean of recent start conditions
+  (`mf_`), the same date in another year as a control (`wy_`, `wypa_`), more day-of-year harmonics (`sm_`), change since a lag
+  (`pk_<c>_d`) and the phase of the animal's own migration from `telemetry.migration_timing` segments (`mg_`, retrospective).
+  Past-only scenes; channels not in the scenes warn and are left out; kept unless `--force`.
+- `environment_views read`: optional `views.out_dir`, so a reading can sit beside an earlier one in the folder of the fits.
 - `models.irl.cell_views` and `destination_reward` views: descriptions of the environment as one-step terms at the candidate
   cells, from the scene of the step's date (value in the cell, mean along the path, fronts and the gradient along the move,
   memory of recent conditions, each also from the wrong year); stages `views` and `views_summary` read them together
