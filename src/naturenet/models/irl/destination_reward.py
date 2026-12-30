@@ -5,6 +5,8 @@ Where do animals head? One-step rewards, a seasonal destination, planning ahead 
     python -m naturenet.models.irl.destination_reward simulate -y destination.yaml --states 4 --split animal --fold 0
     python -m naturenet.models.irl.destination_reward summary  -y destination.yaml [--suffix _refined]
     python -m naturenet.models.irl.destination_reward refine   -y destination.yaml --states 4 --split animal --fold 0 [--model hiql]
+    python -m naturenet.models.irl.destination_reward views    -y destination.yaml --states 3 --split animal --fold 0
+    python -m naturenet.models.irl.destination_reward views_summary -y destination.yaml
 
 Every model starts from the movement states (HMM with K states, layered_reward hmm) of the same fold and has to add to them:
 
@@ -39,6 +41,36 @@ the error builds up along the way and does not come from single steps.
 
 Every finished model is a file, so an interrupted job continues where it stopped.
 
+forward  settings of the move between cells (all off by default: the runs of plans 09a and 09a2):
+         map_density: true            destination and range as share per area; a share per cell counts the cell area a second
+                                      time (the kernel has it already), and 1 degree cells shrink to the north
+         landing: kernel              simulated seals land where their movement state goes inside the chosen cell
+                                      (landing_points^2 points), not anywhere in it, so the heading of the next step is kept
+         lookahead_headings: 8        the look-ahead of the planning models moves between cells entered with a heading
+         directions: true_bearing     hiql: directions from the true position, staying = cell centre within stay_km
+extends  other.yaml (or a list, read in order): its settings, overridden by this file (one run differing from another in a few
+         settings). A missing file in a list is a STOP.
+cells    {name: npz}: cell files added to those of the reward yaml, for the views. Steps are still limited to the scenes of
+         the reward yaml's files (its ``require``), so fits copied from runs without these files stay comparable.
+views    environment views (cell_views): ``view:<name>`` in the terms of a model adds that description of the ocean at the
+         cells it can move to, from the scene of the step's own date (value in the cell, mean along the path, fronts and the
+         gradient along the move, memory of what it had, the same from the wrong year). They are one-step terms: a planning
+         model plans with its maps and adds the view to the step. Simulated seals see the scenes of the trip's own dates.
+views_read  after fit (stage views per fold, then views_summary), the views read together rather than ranked:
+             models: [<fitted models>]        named: ocean        # the view whose variables name what a reward prefers
+             stands: {<model>: [<reference>, <wrong-year twin>]}  # gains of summary that must hold before reading a model
+             what: {<model>: "what it stands for"}                 n_shifts: 20
+           prefers    within each choice, correlation of the view part of the reward with every named variable, by mode
+                      (steps the model puts in that mode), with an interval over animals
+           explained  share of that reward the named variables account for (low = it sees what they do not name, or noise)
+           agree      do two view models prefer the same cells of the same choice (reward of the views, averaged over modes)?
+           modes      do two models with their own modes put the same steps in the same mode? Modes belong to the same
+                      movement states, so labels match; adjusted = 0 as after shifting one in time within the animal, 1 always
+           weights    the view weights per mode and fold, and how often they keep their sign
+         A view that does not stand is not shown to be wrong: these steps, in this form of reward, do not show what it adds.
+reuse    {dir, models}: fits copied from an earlier run where the forward settings change nothing (they are simulated again).
+compare_with  {label: {dir, suffix}}: summary sets the tables of those runs beside these ones (forward_check_*_<label>.csv).
+
 refine   continues fits that did not converge (``refine.models``) and tries more discounts (``refine.gammas``) for the planning
          models, after ``fit``. A model with its own modes starts from its ``start`` model as it is then, so it follows a new discount
          of planning_destination; with the same discount it continues where it stopped. Long fits save their state every
@@ -59,14 +91,16 @@ import pandas as pd
 import torch
 import yaml
 from scipy.optimize import minimize
+from scipy.special import gammaln, i0e, logsumexp
 
 from naturenet.models.ssf.layered_choice import partners
 from naturenet.models.ssf.run_choice_benchmark import grouped_bootstrap_gain
 from naturenet.telemetry.provenance import code_versions, now_utc
 
+from . import cell_views as cv
 from . import layered_reward as lr
 from . import run_cell_reward as rc
-from .cell_reward import kernel
+from .cell_reward import R_KM, kernel
 
 PERSONAL = ("route_own", "route_other", "place_own", "place_other")
 NEG = -1e9
@@ -80,6 +114,61 @@ def km_t(la, lo, La, Lo):
     return rc.km(la[:, None], lo[:, None], La[None], Lo[None]).astype(np.float32)
 
 
+# ---------------------------------------------------------------- geometry of a move (``forward``)
+
+def bearing(la, lo, La, Lo):
+    """km and bearing (rad, clockwise from north, as the headings) from (la, lo) to (La, Lo); numpy, broadcast."""
+    a1, a2, dl = np.radians(la), np.radians(La), np.radians(np.asarray(Lo) - lo)
+    h = np.sin((a2 - a1) / 2) ** 2 + np.cos(a1) * np.cos(a2) * np.sin(dl / 2) ** 2
+    d = 2 * R_KM * np.arcsin(np.sqrt(np.clip(h, 0, 1)))
+    return d, np.arctan2(np.sin(dl) * np.cos(a2), np.cos(a1) * np.sin(a2) - np.sin(a1) * np.cos(a2) * np.cos(dl))
+
+
+def centres(g, cell):
+    r, c = np.divmod(np.asarray(cell), g.nx)
+    return g.lat_max - (r + .5) * g.res, g.lon_min + (c + .5) * g.res
+
+
+def head_index(b, H):
+    return np.rint(np.mod(b, 2 * np.pi) / (2 * np.pi / H)).astype(int) % H
+
+
+def arrival(g, la, lo, hd, cell, H):
+    """(n, C) heading (one of H) on arrival in the candidate cells (ids, -1 = not usable), from the true position to the cell
+    centre; a move inside the own cell keeps the heading so far."""
+    cell = np.asarray(cell)
+    _, b = bearing(la[:, None], lo[:, None], *centres(g, np.clip(cell, 0, None)))
+    keep = head_index(np.where(np.isfinite(hd), hd, 0.0), H)
+    return np.where(cell == g.cell(la, lo)[:, None], keep[:, None], head_index(b, H))
+
+
+def true_sectors(g, la, lo, cell, stay_km):
+    """0 = stay (cell centre closer than stay_km), 1..8 = direction from the true position to the cell centre."""
+    d, b = bearing(la[:, None], lo[:, None], *centres(g, np.clip(np.asarray(cell), 0, None)))
+    return np.where(d < stay_km, 0, 1 + head_index(b, 8))
+
+
+def land(g, la, lo, hd, cell, lw, params, q, rng):
+    """Positions inside the chosen cells, drawn from the movement kernel on q x q points (as the kernel integrates them) and
+    spread inside their part of the cell; lw (n, K): log weights of the movement states."""
+    La, Lo = centres(g, cell)
+    u = (np.arange(q) + .5) / q - .5
+    uy, ux = (v.ravel() for v in np.meshgrid(u, u, indexing="ij"))
+    la2, lo2 = La[:, None] + uy * g.res, Lo[:, None] + ux * g.res
+    d, b = bearing(la[:, None], lo[:, None], la2, lo2)
+    d, has, turn = np.maximum(d, 1.0), np.isfinite(hd)[:, None], b - np.nan_to_num(hd)[:, None]
+    lk = []
+    for p in params:
+        k, s, kap = float(p["gamma_shape"]), float(p["gamma_scale"]), float(p["vm_kappa"])
+        lg = (k - 2) * np.log(d) - d / s - gammaln(k) - k * np.log(s)
+        lv = np.where(has, kap * np.cos(turn - float(p.get("vm_mu", 0.0))) - kap - np.log(2 * np.pi * i0e(kap)), -np.log(2 * np.pi))
+        lk.append(lg + lv)
+    w = logsumexp(np.stack(lk, -1) + lw[:, None, :], axis=2)
+    j = (w + rng.gumbel(size=w.shape)).argmax(1)
+    i = np.arange(len(j))
+    return la2[i, j] + (rng.random(len(j)) - .5) * g.res / q, lo2[i, j] + (rng.random(len(j)) - .5) * g.res / q
+
+
 # ---------------------------------------------------------------- data
 
 class Problem:
@@ -87,6 +176,8 @@ class Problem:
 
     def __init__(self, cfg, k, split, fold):
         self.cfg, self.c = cfg, cfg["destination"]
+        self.fw = self.c.get("forward") or {}
+        self.H = int(self.fw.get("lookahead_headings", 0) or 0)
         base = lr.with_states(cfg, k)
         h = os.path.join(base["out_dir"], "fits", f"hmm_{split}", f"fold{fold}.npz")
         if not os.path.exists(h):
@@ -119,6 +210,9 @@ class Problem:
         self.bin = np.maximum(np.floor(s["trip_day"].to_numpy(float) / self.step).astype(int), 0)
         self.nb = int(self.bin.max()) + 2
         self.km = km_t(self.lat, self.lon, self.lat, self.lon)
+        # forward.map_density: maps as log density (share per area) instead of log share per cell, which counts cell area twice
+        a = np.log(np.cos(np.radians(self.lat)))
+        self.adj = (a.mean() - a).astype(np.float32) if self.fw.get("map_density") else np.zeros(self.W, np.float32)
         self._groups()
         # scaling of movement terms and trip terms from training steps
         ok = self.cand[self.tr] >= 0
@@ -130,7 +224,7 @@ class Problem:
         self.lp_prev = z.numpy()
         t = s[rc.TRIP].to_numpy(float)
         self.tm, self.ts = t[self.tr].mean(0), rc.sd1(t[self.tr].std(0))
-        self._maps, self._personal, self._P0 = {}, {}, None
+        self._maps, self._personal, self._P0, self._views = {}, {}, None, None
 
     def trip_terms(self, pm, day):
         """Standardised trip terms (type, day and day^2 by type) for arrays of type and day."""
@@ -150,6 +244,17 @@ class Problem:
         a = key.assign(gid=self.gid, la=s["home_lat"], lo=s["home_lon"]).groupby("gid").agg(
             cf=("cf", "first"), pm=("pm", "first"), la=("la", "median"), lo=("lo", "median"))
         self.keys = a
+
+    # ---- views of the environment (cell_views): per step, by the scene of its date
+    def views(self):
+        if self._views is None:
+            self._views = cv.CellViews(self.c.get("views"), self.D.cells, self.D.g, self.s, self.tr, int(self.cfg.get("seed", 0)))
+        return self._views
+
+    def cand_full(self, idx):
+        """Full-grid ids of the candidate cells of steps idx (-1 = not usable)."""
+        c = self.cand[torch.as_tensor(np.asarray(idx))].numpy()
+        return np.where(c >= 0, self.D.w[np.clip(c, 0, None)], -1)
 
     # ---- maps
     def density(self):
@@ -189,12 +294,12 @@ class Problem:
                 rg = np.log(0.95 * (z @ S.T) / max(z.sum(), 1e-9) + u)
                 # days with fewer than three animals: the map without time
                 q = np.where(n >= 3, np.log(0.95 * q / np.maximum(n, 1e-9) + u), rg[None])
-                self._dens[g, int(pm)] = (q.astype(np.float32), rg.astype(np.float32))
+                self._dens[g, int(pm)] = ((q + self.adj).astype(np.float32), (rg + self.adj).astype(np.float32))
         return self._dens
 
     def maps(self, terms):
         """(groups, bins, W, F) features of the terms that depend on group and day only, and their names."""
-        t = tuple(x for x in terms if x not in PERSONAL)
+        t = tuple(x for x in terms if x not in PERSONAL and not x.startswith("view:"))
         if t in self._maps:
             return self._maps[t]
         k, out, names = self.keys, [], []
@@ -258,7 +363,7 @@ class Problem:
         return self._personal[term]
 
     def extra(self, terms, idx):
-        """(n, C, e) personal terms at the candidate cells."""
+        """(n, C, e) personal terms, then the view terms, at the candidate cells."""
         out, c = [], self.cand[idx].clamp_min(0).numpy()
         u = self.s["uid"].to_numpy()[idx]
         for t in terms:
@@ -270,11 +375,19 @@ class Problem:
                 if v in m:
                     q = m[v]
                     x[i] = q[c[i]] if q.ndim == 1 else q[self.bin[idx[i]][:, None], c[i]]
-            out.append(x)
-        return torch.as_tensor(np.stack(out, 2)) if out else None
+            out.append(x[..., None])
+        views = [t[5:] for t in terms if t.startswith("view:")]
+        if views:
+            full = self.cand_full(idx)
+            out += [self.views().steps(v, idx, full, self.cand_full) for v in views]
+        return torch.as_tensor(np.concatenate(out, 2)) if out else None
 
     def planning(self):
-        """Transition matrices (W, W) of the movement states without a heading, and of their mixture: lists of (matrix, transpose)."""
+        """Transition matrices (W, W) of the movement states without a heading, and of their mixture: lists of (matrix, transpose).
+        forward.lookahead_headings H: (W H, W H) between cells entered with one of H headings, so the look-ahead keeps
+        the persistence of the movement states (index cell * H + heading)."""
+        if self._P0 is None and self.H:
+            self._P0 = self._planning_headings()
         if self._P0 is None:
             g, D = self.D.g, self.D
             pos = torch.full((g.ny * g.nx,), -1, dtype=torch.long, device=self.dev)
@@ -291,8 +404,45 @@ class Problem:
             self._P0 = tuple([(q.to_sparse_csr(), q.T.contiguous().to_sparse_csr()) for q in x] for x in (P, mix[None]))
         return self._P0
 
+    def _planning_headings(self):
+        g, D, H, W = self.D.g, self.D, self.H, self.W
+        pos = np.full(g.ny * g.nx, -1)
+        pos[D.w] = np.arange(W)
+        R, Cc, V = [], [], []
+        for h in range(H):
+            for a in range(0, W, 1024):
+                la, lo = self.lat[a:a + 1024], self.lon[a:a + 1024]
+                x, lk, _ = kernel(g, la, lo, np.full(len(la), 2 * np.pi * h / H), self.par)
+                x, lk = x.cpu().numpy(), lk.cpu().numpy().astype(float)
+                i, j = np.nonzero(x >= 0)
+                cell = x[i, j]
+                _, b = bearing(la[i], lo[i], *centres(g, cell))
+                h2 = np.where(cell == D.w[a + i], h, head_index(b, H))
+                R.append((a + i) * H + h), Cc.append(pos[cell] * H + h2), V.append(np.exp(lk[i, j]))
+        R, Cc, V = np.concatenate(R), np.concatenate(Cc), np.concatenate(V)
+        V = V / np.maximum(np.stack([np.bincount(R, V[:, k], W * H) for k in range(self.K)], 1)[R], 1e-30)
+        mix = V @ np.linalg.matrix_power(self.G, 500)[0]
+        ix = torch.as_tensor(np.stack([R, Cc]), device=self.dev)
+
+        def pair(v):
+            v = torch.as_tensor(v, dtype=torch.float64, device=self.dev)
+            return (torch.sparse_coo_tensor(ix, v, (W * H, W * H)).coalesce().to_sparse_csr(),
+                    torch.sparse_coo_tensor(ix.flip(0), v, (W * H, W * H)).coalesce().to_sparse_csr())
+        print(f"look-ahead with {H} headings: {W * H} cell headings, {len(R)} moves", flush=True)
+        return [pair(V[:, k]) for k in range(self.K)], [pair(mix)]
+
+    def arrival(self, idx):
+        s = self.s.iloc[idx]
+        return arrival(self.D.g, s["lat"].to_numpy(float), s["lon"].to_numpy(float), s["heading"].to_numpy(float),
+                       self.cand[idx].numpy(), self.H)
+
     def sector(self, idx):
-        """0 = stay, 1..8 = direction of the candidate cell (north, north-east, ...)."""
+        """0 = stay, 1..8 = direction of the candidate cell (north, north-east, ...). forward.directions true_bearing: from the
+        true position, staying = cell centre within forward.stay_km."""
+        if self.fw.get("directions") == "true_bearing":
+            s = self.s.iloc[idx]
+            return true_sectors(self.D.g, s["lat"].to_numpy(float), s["lon"].to_numpy(float), self.cand[idx].numpy(),
+                                float(self.fw.get("stay_km", 40)))
         return sectors(self.D.g, self.s["lat"].to_numpy(float)[idx], self.offcol[idx])
 
     def place(self, lat, lon, pm, day):
@@ -337,8 +487,12 @@ class Model:
         self.pn = [t for t in self.terms if t in PERSONAL]
         if self.pn and gamma:
             raise SystemExit("STOP: personal terms cannot be planned with (a map per trip and day)")
+        # views: one-step terms of the date of the step; a planning model plans with its maps only, the view is added to the step
+        self.vn = [t[5:] for t in self.terms if t.startswith("view:")]
+        self.vnames = [f"view:{v}:{x}" for v in self.vn for x in P.views().names(v)]
         self.nm = 6 if spec.get("move", True) else 0
-        self.nf, self.ne = self.X.shape[3], len(self.pn)
+        self.nf, self.ne = self.X.shape[3], len(self.pn) + len(self.vnames)
+        self.H = P.H if (self.gamma and self.nf) else 0          # values by the heading on arrival (forward.lookahead_headings)
         self.n, self.K = self.nm + self.nf + self.ne, P.K
         self.nq = P.place([0], [0], [0], [0])[1] if self.act else 0
         self.C = torch.eye(self.n, device=P.dev) if scale is None else torch.as_tensor(scale, dtype=torch.float32, device=P.dev)
@@ -358,20 +512,21 @@ class Model:
         return out
 
     def value_maps(self, th):
-        """(groups, bins, W, modes): r + gamma V."""
+        """(groups, bins, W, modes): r + gamma V; with headings (groups, bins, W H, modes)."""
         r = self.X @ th[:, self.nm:self.nm + self.nf].T
         if self.gamma == 0 or not self.nf:
             return r
         PK, mix = self.P.planning()
         T = PK if self.own else mix
         r = r.double()                                            # far cells are e^-100 below the best one
-        out = [r[:, -1]]
+        H = self.H or 1
+        out = [r[:, -1].repeat_interleave(H, 1)]
         for b in range(r.shape[1] - 2, -1, -1):                   # the value after a move on day bin b: choices from b + 1 on
             u = out[-1]
             top = u.detach().amax(1, keepdim=True)
             V = torch.log(Expect.apply(torch.exp(u - top), T).clamp_min(1e-300)) + top
             V = V - V.mean(1, keepdim=True)
-            out.append(r[:, b] + self.gamma * V)
+            out.append(r[:, b].repeat_interleave(H, 1) + self.gamma * V)
         return torch.stack(out[::-1], 1).float()
 
     def prepare(self, idx):
@@ -398,6 +553,8 @@ class Model:
                  base=lk if self.own else torch.logsumexp(lk + lp[:, None], 2)[..., None], move=P.move[ix].to(P.dev)[..., :self.nm],
                  g=torch.as_tensor(P.gid[idx], device=P.dev), b=torch.as_tensor(P.bin[idx], device=P.dev),
                  w=torch.as_tensor(P.s["w"].to_numpy()[idx], dtype=torch.float32, device=P.dev))
+        if self.H:
+            d["hs"] = torch.as_tensor(P.arrival(np.asarray(idx)), device=P.dev).long()
         if self.own:                                              # share of every state's moves that ends on usable cells
             d["mass"] = torch.logsumexp(lk.masked_fill(d["bad"][..., None], NEG), 1)
         e = P.extra(self.terms, idx)
@@ -409,7 +566,8 @@ class Model:
         th = p["th"]
         x = d["base"][a:b] + d["move"][a:b] @ th[:, :self.nm].T
         if self.nf:
-            x = x + U[d["g"][a:b, None], d["b"][a:b, None], d["cand"][a:b]]
+            c = d["cand"][a:b] * self.H + d["hs"][a:b] if self.H else d["cand"][a:b]
+            x = x + U[d["g"][a:b, None], d["b"][a:b, None], c]
         if self.ne:
             x = x + d["E"][a:b] @ th[:, self.nm + self.nf:].T
         if self.act:
@@ -578,6 +736,16 @@ def fit(cfg, k, split, fold, only=None):
         todo = {n: m for n, m in todo.items() if n in (only, need)}
         if not todo:
             raise SystemExit(f"STOP: the split {split} has no model {only}")
+    ru, sp = cfg["destination"].get("reuse") or {}, specs(cfg, split)
+    for n in [n for n in ru.get("models", []) if n in sp and not os.path.exists(os.path.join(od, n + ".parquet"))]:
+        src = os.path.join(ru["dir"], f"k{k}", split, f"fold{fold}", n)    # fits the forward settings do not change
+        if all(os.path.exists(src + e) for e in (".npz", ".parquet")):
+            for e in (".npz", ".parquet"):                        # whole files only: other jobs of the fold may look
+                shutil.copy2(src + e, os.path.join(od, f"{n}.{os.getpid()}.tmp"))
+                os.replace(os.path.join(od, f"{n}.{os.getpid()}.tmp"), os.path.join(od, n + e))
+            print(f"{n}: reused from {src}")
+        else:
+            print(f"WARNING: {n} not in {ru['dir']}: fitted here")
     if all(os.path.exists(os.path.join(od, n + ".parquet")) for n in todo):
         print(f"exists: all models in {od}")
         return
@@ -593,7 +761,8 @@ def fit(cfg, k, split, fold, only=None):
         if spec.get("modes") == "own":                            # starts at the one-reward model of the same terms
             q = np.load(os.path.join(od, spec["start"] + ".npz"))
             m = Model(P, spec, float(q["gamma"]), q["scale"])
-            x, rep = m.fit(P.tr, q["z"])
+            st = os.path.join(od, name + ".state.npz")
+            x, rep = m.fit(P.tr, q["z"], every=cfg["destination"].get("save_every"), state=st if cfg["destination"].get("save_every") else None)
             best = (rep["nll"], m, x, rep)
         else:
             for gm in g:
@@ -605,6 +774,8 @@ def fit(cfg, k, split, fold, only=None):
                     best = (rep["nll"], m, x, rep)
         _, m, x, rep = best
         lp = write(P, od, name, m, x, rep, info, fold)
+        if os.path.exists(os.path.join(od, name + ".state.npz")):
+            os.remove(os.path.join(od, name + ".state.npz"))
         print(f"{name}: held out {lp:.4f} per step, g {m.gamma:g}, {rep['iterations']} iterations, {(time.time() - t0) / 60:.0f} min;{note}",
               flush=True)
 
@@ -635,7 +806,7 @@ def write(P, od, name, m, x, rep, info, fold):
     th = m.unpack(torch.as_tensor(x, dtype=torch.float32, device=P.dev))["th"].cpu().numpy() if len(x) else np.zeros((1, 0))
     save(p + ".npz", z=x, scale=m.C.cpu().numpy(), gamma=m.gamma, theta=th, converged=rep["converged"], train_nll=rep["nll"],
          names=np.array((["move:dist", "move:log_dist", "move:cos_turn", "move:dist:prev", "move:log_dist:prev", "move:cos_turn:prev"][:m.nm]
-                         + m.names + m.pn), dtype=str))
+                         + m.names + m.pn + m.vnames), dtype=str))
     o.to_parquet(p + ".tmp", index=False)
     os.replace(p + ".tmp", p + ".parquet")
     return float(lp.mean())
@@ -739,6 +910,18 @@ def walk(P, m, z, trips, n, seed):
     path = np.full((2, len(trips) * n, L.max() + 1), np.nan)
     path[:, :, 0] = la, lo
     per = [P.personal(t) for t in m.pn]
+    V, scen, mem = (P.views() if m.vn else None), {}, {}
+    for v in m.vn:                                                # scenes of the trip's own dates, memory from the start
+        col = V._col(V.spec[v])
+        sc = np.full((len(trips), L.max() + 1), -1, np.int64)
+        for t, tr in enumerate(trips):
+            sc[t, :len(tr)] = tr[col].to_numpy()
+            sc[t, len(tr):] = sc[t, len(tr) - 1]
+        scen[v] = sc
+        if V.spec[v].get("memory"):
+            m0 = np.repeat(V.memory(v)[ix], n, 0).astype(float)
+            mem[v] = [m0, m0.copy(), np.ones_like(m0), 0.5 ** (1.0 / float(V.spec[v]["memory"].get("half_life_steps", 3)))]
+    wv = p["th"][:, m.nm + m.nf + len(m.pn):].cpu().numpy().astype(float) if m.vn else None
     for q in range(L.max()):
         N = int((L > q).sum()) * n
         b = np.minimum(b0[:N] + q, P.nb - 1)
@@ -747,7 +930,7 @@ def walk(P, m, z, trips, n, seed):
             u = lG[None] + A[None] + (x @ S.T)[:, None]
             u = u - np.logaddexp.reduce(u, axis=2, keepdims=True)
             lpi[:N] = np.logaddexp.reduce(lpi[:N, :, None] + u, axis=1)
-        j, stay, lk1 = np.zeros(N, int), np.zeros(N, bool), np.zeros((N, P.K))
+        j, stay, lk1, cid = np.zeros(N, int), np.zeros(N, bool), np.zeros((N, P.K)), np.zeros(N, int)
         for a in range(0, N, 1024):
             i = slice(a, min(a + 1024, N))
             c, lk, mv = kernel(g, la[i], lo[i], hd[i], P.par)
@@ -758,7 +941,8 @@ def walk(P, m, z, trips, n, seed):
             if m.nm:
                 v = v + rc.move_terms(mv, zl[:, None], P.sc) @ p["th"][:, :m.nm].T
             if m.nf:
-                v = v + U[torch.as_tensor(gid[i][:, None], device=dev), torch.as_tensor(b[i][:, None], device=dev), torch.as_tensor(ce, device=dev)]
+                ch = ce * m.H + arrival(g, la[i], lo[i], hd[i], c, m.H) if m.H else ce
+                v = v + U[torch.as_tensor(gid[i][:, None], device=dev), torch.as_tensor(b[i][:, None], device=dev), torch.as_tensor(ch, device=dev)]
             v = v.cpu().numpy().astype(float)
             for e, r in enumerate(per):
                 w = float(p["th"][0, m.nm + m.nf + e])
@@ -767,10 +951,17 @@ def walk(P, m, z, trips, n, seed):
                     y = r.get(trips[t]["uid"].iloc[0])
                     if y is not None:
                         v[k, :, 0] += w * (y[ce[k]] if y.ndim == 1 else y[b[i][k][:, None], ce[k]])
+            if m.vn:
+                E = np.concatenate([V.moves(x, la[i], lo[i], c, ok, scen[x][tid[i], q], mem[x][0][i] if x in mem else None, P.cand_full)
+                                    for x in m.vn], 2)
+                v = v + E.astype(float) @ wv.T
             if m.act:
                 Q = p["Q"].cpu().numpy()
                 pl = P.place(la[i], lo[i], pm[i], (b[i] + .5) * P.step)[0]
-                sec = sectors(g, la[i], np.tile(np.arange(len(g.off)), (len(c), 1)))
+                if P.fw.get("directions") == "true_bearing":
+                    sec = true_sectors(g, la[i], lo[i], c, float(P.fw.get("stay_km", 40)))
+                else:
+                    sec = sectors(g, la[i], np.tile(np.arange(len(g.off)), (len(c), 1)))
                 v += Q[:, pl[:, None], sec].transpose(1, 2, 0)
             if m.own:
                 v = np.where(ok[..., None], lk + v, -np.inf)
@@ -782,11 +973,12 @@ def walk(P, m, z, trips, n, seed):
             st = ~ok.any(1)
             v[st] = 0
             jj = (v + rng.gumbel(size=v.shape)).argmax(1)
-            j[i], stay[i] = jj, st
+            j[i], stay[i], cid[i] = jj, st, np.clip(c[np.arange(len(c)), jj], 0, None)
             if m.own:
                 lpi[i] = np.where(np.arange(P.K)[None] == mode[:, None], 0.0, -1e3)
             else:
                 lk1[i] = lk[np.arange(len(c)), jj]
+        lw = lpi[:N].copy() if m.own else lpi[:N] + lk1              # states of this move, for the landing point
         if not m.own:
             u = np.where(stay[:, None], lpi[:N], lpi[:N] + lk1)
             u = u - np.logaddexp.reduce(u, axis=1, keepdims=True)
@@ -794,12 +986,22 @@ def walk(P, m, z, trips, n, seed):
         r1 = np.floor((g.lat_max - la[:N]) / g.res) + g.off[j, 0] + rng.random(N)
         c1 = np.floor((lo[:N] - g.lon_min) / g.res) + g.off[j, 1] + rng.random(N)
         la1, lo1 = np.where(stay, la[:N], g.lat_max - r1 * g.res), np.where(stay, lo[:N], g.lon_min + c1 * g.res)
+        if P.fw.get("landing") == "kernel":                       # not anywhere in the cell, but where the movement state goes
+            mv = ~stay
+            if mv.any():
+                a, o = land(g, la[:N][mv], lo[:N][mv], hd[:N][mv], cid[mv], lw[mv], P.par, int(P.fw.get("landing_points", 5)), rng)
+                la1[mv], lo1[mv] = a, o
         a1, a2, dl = np.radians(la[:N]), np.radians(la1), np.radians(lo1 - lo[:N])
         h1 = np.arctan2(np.sin(dl) * np.cos(a2), np.cos(a1) * np.sin(a2) - np.sin(a1) * np.cos(a2) * np.cos(dl))
         hd[:N] = np.where(stay, hd[:N], h1)
         sp[:N] = np.maximum(rc.km(la[:N], lo[:N], la1, lo1), 1.0)
         la[:N], lo[:N] = la1, lo1
         path[:, :N, q + 1] = la1, lo1
+        for x, (mm, S, Nw, dec) in mem.items():                   # what it has had: the new position in the next step's scene
+            h = V.here(x, la1, lo1, scen[x][tid[:N], q + 1])
+            k = np.isfinite(h)
+            S[:N], Nw[:N] = dec * S[:N] + np.where(k, h, 0), dec * Nw[:N] + k
+            mm[:N] = np.where(Nw[:N] > 0, S[:N] / np.maximum(Nw[:N], 1e-9), mm[:N])
     return path.reshape(2, len(trips), n, -1)
 
 
@@ -809,7 +1011,7 @@ def crowd(P, trips, n, seed):
     out = np.full((2, len(trips), n, L + 1), np.nan)
     for i, t in enumerate(trips):
         k = t.index[0]
-        d = np.exp(P.density()[int(P.keys["cf"].iloc[P.gid[k]]), int(P.pm[k])][0].astype(float))
+        d = np.exp(P.density()[int(P.keys["cf"].iloc[P.gid[k]]), int(P.pm[k])][0].astype(float) - P.adj)   # share per cell
         for q in range(1, len(t) + 1):
             w = d[min(P.bin[k] + q - 1, P.nb - 1)]
             c = rng.choice(P.W, n, p=w / w.sum())
@@ -976,6 +1178,7 @@ def summary(cfg, suffix=""):
         rf.to_csv(os.path.join(od, f"refine_changes{suffix}.csv"), index=False, float_format="%.5f")
         print(rf.groupby(["model", "states"]).agg(converged=("after_converged", "mean"), logp_before=("before_logp", "mean"),
                                                    logp_after=("after_logp", "mean"), minutes=("minutes", "mean")).round(4).to_string())
+    check = compare(c, b, s, suffix)
     nk, v = len(c["states"]), {}
     for (split, a, r, sub, what), h in seen.items():
         v[f"{split}, {sub}: {a} over {r}, {what}"] = dict(
@@ -988,7 +1191,7 @@ def summary(cfg, suffix=""):
             fixed.setdefault(f"{split}, {m}", {})[str(k)] = bool((r["lat_error"].abs() <= float(c.get("max_lat_error", 1.0))).all())
     p = os.path.join(od, f"destination_summary{suffix}.json")
     with open(p + ".tmp", "w") as f:
-        json.dump(dict(results=v, latitude_within_limit=fixed, unfinished=unfinished, max_lat_error=c.get("max_lat_error", 1.0), min_gain=least,
+        json.dump(dict(results=v, latitude_within_limit=fixed, forward_check=check, unfinished=unfinished, max_lat_error=c.get("max_lat_error", 1.0), min_gain=least,
                        created=now_utc(), code_versions=code_versions()), f, indent=1)
     os.replace(p + ".tmp", p)
     pd.set_option("display.width", 200)
@@ -998,21 +1201,283 @@ def summary(cfg, suffix=""):
     print(json.dumps({q: x["holds_on"] for q, x in v.items()}, indent=1))
 
 
-def load(path):
+def compare(c, places, models, suffix):
+    """compare_with: {label: {dir, suffix}}, earlier runs (e.g. before the forward settings) whose tables are set beside these
+    ones: forward_check_{places,models}<suffix>_<label>.csv. Share of the latitude error at day ``check_day`` that is gone
+    (only where it was at least ``min_bias`` degrees), and whether it is at least ``main_cause_share``."""
+    res = {}
+    for label, cw in (c.get("compare_with") or {}).items():
+        res[label] = compare_one(c, places, models, f"{suffix}_{label}", cw)
+    return res or None
+
+
+def compare_one(c, places, models, suffix, cw):
+    out, od, keys = {}, c["out_dir"], ["states", "split", "model"]
+    print(f"compared with {cw['dir']} ({suffix[1:]}):")
+    for name, new, cols, on in (("places", places, ["lat_error", "low", "high", "energy_km"], keys + ["day"]),
+                                ("models", models, ["logp", "north_expected_km", "converged"], keys)):
+        p = os.path.join(cw["dir"], f"{name}{cw.get('suffix', '')}.csv")
+        if not os.path.exists(p) or not len(new):
+            print(f"WARNING: nothing to compare for {name}: {p}")
+            continue
+        j = new[on + cols].merge(pd.read_csv(p)[on + cols], on=on, how="left", suffixes=("", "_before"))
+        j.to_csv(os.path.join(od, f"forward_check_{name}{suffix}.csv"), index=False, float_format="%.5f")
+        if name == "places":
+            day, least = int(c.get("check_day", 30)), float(c.get("main_cause_share", 0.5))
+            x = j[j["day"] == day].dropna(subset=["lat_error_before"])
+            big = x["lat_error_before"].abs() >= float(c.get("min_bias", 0.5))
+            x = x.assign(share_gone=np.where(big, 1 - x["lat_error"].abs() / x["lat_error_before"].abs().clip(lower=1e-9), np.nan))
+            out = {f"{r.split}, {r.model}": {} for r in x.itertuples()}
+            for r in x.itertuples():
+                ok = bool(np.isfinite(r.share_gone))
+                out[f"{r.split}, {r.model}"][str(r.states)] = dict(before=round(r.lat_error_before, 2), after=round(r.lat_error, 2),
+                                                                  share_gone=round(float(r.share_gone), 2) if ok else None,
+                                                                  main_cause=bool(r.share_gone >= least) if ok else None)
+            print(f"latitude error at day {day}, before -> after:")
+            print(x[["states", "model", "lat_error_before", "lat_error", "share_gone", "energy_km_before", "energy_km"]].round(2).to_string(index=False))
+        else:
+            print(j[on + ["logp_before", "logp", "north_expected_km_before", "north_expected_km"]].round(4).to_string(index=False))
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# Reading the views together (stage views, then views_summary)
+# ---------------------------------------------------------------------------------------------------------------------------
+
+def within_corr(a, b, ok):
+    """Correlation over the usable candidate cells of every step (n,); NaN with fewer than 3 cells or no spread."""
+    w = ok.astype(float)
+    n = w.sum(1)
+    ma, mb = (a * w).sum(1) / np.maximum(n, 1), (b * w).sum(1) / np.maximum(n, 1)
+    da, db = (a - ma[:, None]) * w, (b - mb[:, None]) * w
+    sa, sb = np.sqrt((da ** 2).sum(1)), np.sqrt((db ** 2).sum(1))
+    r = (da * db).sum(1) / np.maximum(sa * sb, 1e-12)
+    return np.where((n >= 3) & (sa > 1e-9) & (sb > 1e-9), r, np.nan)
+
+
+def by_group(rows, keys, v, group):
+    """Sum and count of v per animal group, added to rows with the fields of keys."""
+    q = pd.DataFrame(dict(v=v, group=group)).dropna().groupby("group")["v"].agg(["sum", "size"])
+    for g, r in q.iterrows():
+        rows.append(dict(keys, group=g, sum=float(r["sum"]), size=int(r["size"])))
+
+
+def read_views(cfg, k, split, fold):
+    """Per fold: what every view model prefers in named variables, how much of its reward they explain, whether two views
+    prefer the same cells, and whether their modes group the same steps. See views_read in the module notes."""
+    c, od = cfg["destination"], model_dir(cfg, k, split, fold)
+    r = c.get("views_read") or {}
+    sp, want = specs(cfg, split), list(r.get("models") or [])
+    have = [m for m in want if m in sp and os.path.exists(os.path.join(od, m + ".npz"))]
+    if len(have) < len(want):
+        print(f"WARNING: not fitted yet, left out: {sorted(set(want) - set(have))}")
+    if not have:
+        print("WARNING: no view model fitted; nothing read")
+        return
+    outs = {x: os.path.join(od, f"views_read_{x}.csv") for x in ("prefers", "agree", "explained", "modes", "weights")}
+    newest = max(os.path.getmtime(os.path.join(od, m + ".npz")) for m in have)
+    if all(os.path.exists(p) and os.path.getmtime(p) > newest for p in outs.values()):
+        done = pd.read_csv(outs["weights"])["model"].unique() if os.path.getsize(outs["weights"]) > 1 else []
+        if set(have) <= set(done):
+            print(f"exists: views read in {od}")
+            return
+    P = Problem(cfg, k, split, fold)
+    rng = np.random.default_rng(int(cfg.get("seed", 0)) + 5)
+    te = np.sort(P.te[P.s["rep"].to_numpy()[P.te] == 0]) if "rep" in P.s else np.sort(P.te)
+    ok = P.cand[torch.as_tensor(te)].numpy() >= 0
+    group = P.s["group_id"].astype(str).to_numpy()[te]
+    uid = P.s["uid"].astype(str).to_numpy()[te]
+    named = r.get("named", "ocean")
+    X = P.views().steps(named, te, P.cand_full(te), P.cand_full) if P.views().has(named) else None
+    xn = P.views().names(named) if X is not None else []
+    if X is None:
+        print(f"WARNING: no view {named} to name preferences with; prefers and explained left out")
+    got, pref, agree, expl, modes, wts = {}, [], [], [], [], []
+    for name in have:
+        q = np.load(os.path.join(od, name + ".npz"))
+        m = Model(P, sp[name], float(q["gamma"]), q["scale"])
+        d = m.prepare(te)
+        o = np.argsort(d["idx"])
+        _, _, _, pr = m.score(q["z"], d)
+        pr = pr.cpu().numpy()[o]
+        th = m.unpack(torch.as_tensor(q["z"], dtype=torch.float32, device=P.dev))["th"].cpu().numpy()
+        hard = pr.argmax(1) if m.own else np.zeros(len(te), int)
+        rv = None
+        if m.vn:
+            E = d["E"].cpu().numpy()[o][..., len(m.pn):]
+            w = th[:, m.nm + m.nf + len(m.pn):]
+            rv = E @ w.T                                          # (n, C, modes): the part of the reward the views make
+            for z in range(w.shape[0]):
+                for j, f in enumerate(m.vnames):
+                    wts.append(dict(states=k, split=split, fold=fold, model=name, mode=z if m.own else -1, feature=f, weight=float(w[z, j])))
+        got[name] = dict(own=m.own, pr=pr, hard=hard, rv=rv)
+        if rv is None or X is None:
+            continue
+        for z in (range(rv.shape[2]) if m.own else [0]):
+            sel = hard == z
+            if not sel.any():
+                continue
+            a = rv[sel, :, z]
+            for j, v in enumerate(xn):
+                by_group(pref, dict(states=k, split=split, fold=fold, model=name, mode=z if m.own else -1, variable=v),
+                         within_corr(a, X[sel, :, j], ok[sel]), group[sel])
+            u = ok[sel]                                               # pooled within-step R2 of the reward on the named ones
+            ya = (a - (a * u).sum(1, keepdims=True) / np.maximum(u.sum(1, keepdims=True), 1))[u]
+            Xa = X[sel]
+            Xa = (Xa - (Xa * u[..., None]).sum(1, keepdims=True) / np.maximum(u.sum(1, keepdims=True), 1)[..., None])[u]
+            if len(ya) > Xa.shape[1] + 2 and ya.std() > 1e-9:
+                b = np.linalg.lstsq(Xa, ya, rcond=None)[0]
+                expl.append(dict(states=k, split=split, fold=fold, model=name, mode=z if m.own else -1, steps=int(sel.sum()),
+                                 explained_by_named=float(1 - ((ya - Xa @ b) ** 2).sum() / (ya ** 2).sum())))
+    names = list(got)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            A, B = got[a], got[b]
+            if A["rv"] is not None and B["rv"] is not None:          # the reward of the views, averaged over the modes
+                ra = (A["rv"] * A["pr"][:, None, :]).sum(2) if A["own"] else A["rv"][..., 0]
+                rb = (B["rv"] * B["pr"][:, None, :]).sum(2) if B["own"] else B["rv"][..., 0]
+                by_group(agree, dict(states=k, split=split, fold=fold, model=a, other=b), within_corr(ra, rb, ok), group)
+            if A["own"] and B["own"]:                                # modes belong to the same movement states, so labels match
+                same = float((A["hard"] == B["hard"]).mean())
+                ch = []
+                for _ in range(int(r.get("n_shifts", 20))):
+                    h = B["hard"].copy()
+                    for u in np.unique(uid):
+                        j = np.flatnonzero(uid == u)
+                        if len(j) > 1:
+                            h[j] = np.roll(h[j], int(rng.integers(1, len(j))))
+                    ch.append(float((A["hard"] == h).mean()))
+                ch = float(np.mean(ch))
+                modes.append(dict(states=k, split=split, fold=fold, model=a, other=b, same_mode=same, after_shifts=ch,
+                                  adjusted=(same - ch) / max(1 - ch, 1e-9), steps=len(te)))
+    for x, rows in (("prefers", pref), ("agree", agree), ("explained", expl), ("modes", modes), ("weights", wts)):
+        pd.DataFrame(rows).to_csv(outs[x] + ".tmp", index=False, float_format="%.5f")
+        os.replace(outs[x] + ".tmp", outs[x])
+    print(f"views read for {len(have)} models, {len(te)} test steps -> {od}/views_read_*.csv")
+
+
+def views_summary(cfg, suffix=""):
+    """Folds together: preferences and agreement with intervals over animals, explained shares, modes, weights; and for every
+    view model whether it stands (views_read.stands, from the gains of summary)."""
+    c, n = cfg["destination"], int((cfg.get("bootstrap") or {}).get("n", 2000))
+    r, od, least = c.get("views_read") or {}, c["out_dir"], float(cfg.get("min_gain", 1e-3))
+    parts = {x: [] for x in ("prefers", "agree", "explained", "modes", "weights")}
+    for k in c["states"]:
+        for split in c["splits"]:
+            for f in range(int(cfg["splits"][split]["folds"])):
+                for x in parts:
+                    p = os.path.join(model_dir(cfg, k, split, f), f"views_read_{x}.csv")
+                    if os.path.exists(p) and os.path.getsize(p) > 1:
+                        parts[x].append(pd.read_csv(p))
+    if not any(parts.values()):
+        raise SystemExit("STOP: no views read yet (stage views)")
+    rng = np.random.default_rng(int(cfg.get("seed", 0)))
+
+    def boot(q):
+        s, z = q["sum"].to_numpy(), q["size"].to_numpy()
+        i = rng.integers(0, len(q), (n, len(q)))
+        b = s[i].sum(1) / z[i].sum(1)
+        return s.sum() / z.sum(), *np.quantile(b, [.025, .975])
+
+    out = {}
+    for x, keys in (("prefers", ["states", "split", "model", "mode", "variable"]), ("agree", ["states", "split", "model", "other"])):
+        if parts[x]:
+            d = pd.concat(parts[x], ignore_index=True)
+            rows = []
+            for kk, q in d.groupby(keys):
+                v, lo, hi = boot(q.groupby("group")[["sum", "size"]].sum().reset_index())
+                rows.append(dict(zip(keys, kk), corr=v, low=lo, high=hi, animals=q["group"].nunique(), steps=int(q["size"].sum())))
+            out[x] = pd.DataFrame(rows)
+    if parts["explained"]:
+        d = pd.concat(parts["explained"], ignore_index=True)
+        out["explained"] = d.groupby(["states", "split", "model", "mode"]).agg(explained_by_named=("explained_by_named", "mean"),
+                                                                               lowest=("explained_by_named", "min"), highest=("explained_by_named", "max"),
+                                                                               folds=("fold", "nunique")).reset_index()
+    if parts["modes"]:
+        d = pd.concat(parts["modes"], ignore_index=True)
+        out["modes"] = d.groupby(["states", "split", "model", "other"]).agg(same_mode=("same_mode", "mean"), after_shifts=("after_shifts", "mean"),
+                                                                            adjusted=("adjusted", "mean"), lowest=("adjusted", "min"),
+                                                                            folds=("fold", "nunique")).reset_index()
+    if parts["weights"]:
+        d = pd.concat(parts["weights"], ignore_index=True)
+        out["weights"] = d.groupby(["states", "split", "model", "mode", "feature"]).agg(
+            weight=("weight", "mean"), sd=("weight", "std"), same_sign=("weight", lambda w: float(max((w > 0).mean(), (w < 0).mean()))),
+            folds=("fold", "nunique")).reset_index()
+    stands = {}
+    g = os.path.join(od, f"gains{suffix}.csv")
+    if r.get("stands") and os.path.exists(g):
+        gains = pd.read_csv(g)
+        gains = gains[gains["what"] == "next step"]
+        for m, refs in r["stands"].items():
+            for ref in refs:
+                q = gains[(gains["model"] == m) & (gains["reference"] == ref)]
+                stands.setdefault(m, {})[ref] = {str(int(a.states)): bool(a.low > 0 and a.gain >= least) for a in q.itertuples()} or "not compared"
+    elif r.get("stands"):
+        print(f"WARNING: {g} missing: run summary first; stands left out")
+    for m, x in stands.items():
+        stands[m]["stands"] = all(isinstance(v, dict) and v and all(v.values()) for v in x.values())
+    for x, t in out.items():
+        if stands and "model" in t:
+            t["model_stands"] = t["model"].map(lambda m: stands.get(m, {}).get("stands"))
+        t.to_csv(os.path.join(od, f"views_{x}{suffix}.csv"), index=False, float_format="%.5f")
+    p = os.path.join(od, f"views_read{suffix}.json")
+    res = dict(stands=stands, what=r.get("what") or {}, named=r.get("named", "ocean"), min_gain=least, created=now_utc(), code_versions=code_versions())
+    if "modes" in out:
+        res["modes"] = {f"{a.model} / {a.other} ({a.states} states)": round(float(a.adjusted), 3) for a in out["modes"].itertuples()}
+    if "explained" in out:
+        res["explained_by_named"] = {f"{a.model}, mode {a.mode} ({a.states} states)": round(float(a.explained_by_named), 3)
+                                     for a in out["explained"].itertuples()}
+    with open(p + ".tmp", "w") as f:
+        json.dump(res, f, indent=1)
+    os.replace(p + ".tmp", p)
+    pd.set_option("display.width", 200)
+    if "explained" in out:
+        print(out["explained"].round(3).to_string(index=False))
+    if "modes" in out:
+        print(out["modes"].round(3).to_string(index=False))
+    print(json.dumps({m: x.get("stands") for m, x in stands.items()}, indent=1))
+
+
+def merged(a, b):
+    """b over a; dictionaries are merged, everything else replaced."""
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = merged(a[k], v) if isinstance(v, dict) and isinstance(a.get(k), dict) else v
+    return out
+
+
+def read_settings(path):
+    """A settings file; ``extends: other.yaml`` (next to it) is read first and overridden by this one."""
     with open(path) as f:
         c = yaml.safe_load(f)
+    if c.get("extends"):
+        e, base = c.pop("extends"), {}
+        for x in ([e] if isinstance(e, str) else list(e)):
+            x = x if os.path.isabs(x) else os.path.join(os.path.dirname(os.path.abspath(path)), x)
+            if not os.path.exists(x):
+                raise SystemExit(f"STOP: {path} extends {x}, which does not exist")
+            base = merged(base, read_settings(x))
+        c = merged(base, c)
+    return c
+
+
+def load(path):
+    c = read_settings(path)
     r = c["reward_yaml"]
     r = r if os.path.isabs(r) else os.path.join(os.path.dirname(os.path.abspath(path)), r)
     with open(r) as f:
         cfg = yaml.safe_load(f)
     for sp in cfg["splits"].values():
         sp["folds_csv"] = cfg["folds_csv"]
+    if c.get("cells"):                                            # more cell files for the views; the steps stay those of the
+        cfg.setdefault("require", list(cfg["cells"]))             # reward yaml's own files, so earlier fits remain comparable
+        cfg["cells"] = dict(cfg["cells"], **c["cells"])
     return dict(cfg, destination=c)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("stage", choices=["fit", "refine", "simulate", "summary"])
+    ap.add_argument("stage", choices=["fit", "refine", "simulate", "summary", "views", "views_summary"])
     ap.add_argument("-y", "--yaml", required=True)
     ap.add_argument("--states", type=int, default=3)
     ap.add_argument("--split", default="animal")
@@ -1030,6 +1495,10 @@ def main(argv=None):
         refine(cfg, a.states, a.split, a.fold, a.model)
     elif a.stage == "simulate":
         simulate(cfg, a.states, a.split, a.fold)
+    elif a.stage == "views":
+        read_views(cfg, a.states, a.split, a.fold)
+    elif a.stage == "views_summary":
+        views_summary(cfg, a.suffix)
     else:
         summary(cfg, a.suffix)
 

@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.irl.cell_views` and `destination_reward` views: descriptions of the environment as one-step terms at the candidate
+  cells, from the scene of the step's date (value in the cell, mean along the path, fronts and the gradient along the move,
+  memory of recent conditions, each also from the wrong year); stages `views` and `views_summary` read them together
+  (preferences in named variables, share explained, agreement between views, the same modes or not, weights); `cells` adds
+  cell files without changing the steps; `extends` takes a list.
+- `environment.point_cells`: SIT-FUSE continuous features (encoder output, input window, cluster probabilities) averaged onto
+  coarse map cells from `export_point_features` at a few pixels per cell, in the layout of `cell_stack`.
+- `models.irl.destination_reward`: `forward` settings of the move between cells, all off by default: maps as density
+  (`map_density`), landing points from the movement kernel (`landing: kernel`), a look-ahead with headings
+  (`lookahead_headings`), hiql directions from the true position (`directions: true_bearing`); `reuse` of unchanged fits,
+  `extends` for settings files, `compare_with` tables beside an earlier run (`forward_check_*.csv`), saved state for long fits.
 - `map_swirl` look-ahead (`plan`) weighs each next move among the drawn cells by the mode's own distance, turn (heading into the
   cell) and time terms, as in the marine grid check; `plan.kernel: false` keeps the older flat look-ahead without heading.
 - `telemetry.migration_timing`: when animals shift range (migrant or resident per animal-year, departure and arrival in spring and
