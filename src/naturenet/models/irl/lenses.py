@@ -32,6 +32,7 @@ Config::
         published: {model: published_swirl_k2, part: bin, what: "..."}            # part: score to compare (total or bin)
       questions:
         - {name: habitat, ask: "does habitat add to movement?", view: step_selection, against: movement}
+        - {name: last_year, ask: "...", view: a, against: b, only: tm_has_yr}      # only steps where this column of the step is above 0
       n_boot: 1000
       n_shifts: 50
       out_dir: .../plan21/<ds>
@@ -64,18 +65,27 @@ def run_scores(rc):
     return ch, {part: sc.pivot_table(index="stratum_id", columns="model", values=part, aggfunc="first").reindex(sid) for part in ("total", "bin")}
 
 
-def compare(tab, ch, a, b, part, nb, seed):
-    """Gain of model a over b per step and its interval over animals, on the steps both scored."""
+MIN_ANIMALS = 6                                                          # fewer cannot carry an interval over animals
+
+
+def steps_with(ch, col):
+    """Steps (all of the run) where a column that is the same for every cell of a step is above 0, or None."""
+    return np.nan_to_num(ch.first[col].to_numpy(float)) > 0 if col in ch.first else None
+
+
+def compare(tab, ch, a, b, part, nb, seed, keep=None):
+    """Gain of model a over b per step and its interval over animals, on the steps both scored (and in ``keep``)."""
     t = tab[part]
     if a not in t or b not in t:
         return None
     uid = ch.uid if ch.new is None else ch.uid[ch.new]
     d = (t[a] - t[b]).to_numpy()
-    ok = np.isfinite(d)
+    ok = np.isfinite(d) if keep is None else np.isfinite(d) & keep
     if ok.sum() < 20:
         return None
     g, ci = gain(d[ok], uid[ok], draws(uid[ok], nb, seed))
-    return dict(gain=g, ci95=ci, passes=bool(ci[0] > 0 and g >= ms.MIN_GAIN), n_steps=int(ok.sum()), n_animals=len(np.unique(uid[ok])))
+    n = len(np.unique(uid[ok]))
+    return dict(gain=g, ci95=ci, passes=bool(ci[0] > 0 and g >= ms.MIN_GAIN and (keep is None or n >= MIN_ANIMALS)), n_steps=int(ok.sum()), n_animals=n)
 
 
 def held_modes(ch, rc, model):
@@ -121,8 +131,15 @@ def read(cfg):
             S = {k: x[ch.new] for k, x in S.items() if x[ch.new].sum() >= 100}
         for q in L.get("questions") or []:
             a, b = model_of(q["view"]), model_of(q["against"])
-            c = compare(tab, ch, a, b, part_of(q["view"], q["against"]), nb, seed)
-            qrows.append(dict(name=q["name"], ask=q.get("ask", ""), view=q["view"], against=q["against"], animals=run,
+            keep = None
+            if q.get("only"):
+                keep = steps_with(ch, q["only"])
+                if keep is None:
+                    print(f"WARNING: {run}: {q['name']}: no column {q['only']}; not answered")
+                    keep = np.zeros(ch.n, bool)
+                keep = keep if ch.new is None else keep[ch.new]
+            c = compare(tab, ch, a, b, part_of(q["view"], q["against"]), nb, seed, keep)
+            qrows.append(dict(name=q["name"], ask=q.get("ask", ""), view=q["view"], against=q["against"], animals=run, only=q.get("only", ""),
                               **({} if c is None else dict(c, ci_low=c["ci95"][0], ci_high=c["ci95"][1])), missing=c is None))
             if c is None:
                 continue
@@ -130,7 +147,7 @@ def read(cfg):
                 t = tab[part_of(q["view"], q["against"])]
                 d = (t[a] - t[b]).to_numpy()
                 uid = ch.uid if ch.new is None else ch.uid[ch.new]
-                ok = k & np.isfinite(d)
+                ok = k & np.isfinite(d) & (True if keep is None else keep)
                 if ok.sum() < 50:
                     continue
                 g, ci = gain(d[ok], uid[ok], draws(uid[ok], nb, seed), 0.025 / len(S))

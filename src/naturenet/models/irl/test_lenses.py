@@ -22,6 +22,7 @@ def test_lenses_on_fitted_and_new_animals(tmp_path, capsys):
         r, c = tab["cell"].to_numpy() // grid.nx, tab["cell"].to_numpy() % grid.nx
         for k, v in lay.items():
             tab[k] = v[r, c]
+        tab["has"] = (tab["stratum_id"] % 2 == 0).astype(float)          # half of the steps have a history
         tab.to_parquet(tmp_path / f"{name}.parquet", index=False)
         files.append(tmp_path / f"{name}.json")
         files[-1].write_text(json.dumps(dict(choices=str(tmp_path / f"{name}.parquet"), ring_candidates=info)))
@@ -42,7 +43,8 @@ def test_lenses_on_fitted_and_new_animals(tmp_path, capsys):
                  planning=dict(model="plan05_k2"), map_free=dict(model="actions_k2"), flexible=dict(model="net_k1"), gone=dict(model="nope_k1"))
     qs = [dict(name="habitat", ask="does habitat add to movement?", view="step_selection", against="movement"),
           dict(name="planning", view="planning", against="swirl"), dict(name="flexible", view="flexible", against="step_selection"),
-          dict(name="switching", view="swirl", against="hmm_ssf"), dict(name="lost", view="gone", against="movement")]
+          dict(name="switching", view="swirl", against="hmm_ssf"), dict(name="lost", view="gone", against="movement"),
+          dict(name="half", view="step_selection", against="movement", only="has"), dict(name="none", view="step_selection", against="movement", only="no_column")]
     cfg = dict(lenses=dict(runs={k: str(v) for k, v in runs.items()} | dict(other=str(tmp_path / "none.yaml")), views=views, questions=qs,
                            n_boot=50, n_shifts=5, out_dir=str(tmp_path / "lenses")))
     p = tmp_path / "l.yaml"
@@ -53,6 +55,9 @@ def test_lenses_on_fitted_and_new_animals(tmp_path, capsys):
     s = json.load(open(tmp_path / "lenses" / "lenses.json"))
     assert s["questions"]["habitat"]["holds"] and s["questions"]["habitat"]["fitted"] and s["questions"]["habitat"]["new"]
     assert s["questions"]["lost"]["holds"] is False and s["views"]["swirl"]["fitted"]["n_animals"] == 5 and s["views"]["swirl"]["new"]["n_animals"] == 3
+    q = pd.read_csv(tmp_path / "lenses" / "lens_questions.csv").query("animals == 'fitted'").set_index("name")
+    assert 0.3 < q.loc["half", "n_steps"] / q.loc["habitat", "n_steps"] < 0.7 and q.loc["half", "gain"] > 0
+    assert not q.loc["half", "passes"] and not s["questions"]["none"]["holds"] and "no column no_column" in out      # 5 animals are too few
     m = pd.read_csv(tmp_path / "lenses" / "lens_modes.csv")
     assert {"hmm_ssf", "swirl", "planning", "map_free"} >= set(m["a"]) | set(m["b"]) and (m["same_steps"] <= 1).all()
     w = pd.read_csv(tmp_path / "lenses" / "lens_where.csv")

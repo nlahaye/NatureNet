@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `telemetry.route_memory`: what migrating land animals keep of earlier years: own route against the routes of others and a mirrored
+  route (`route`), keeping to one line against reordered moves (`line`), own dates against the calendar (`dates`), each first tried on
+  simulated animals (`known`), whose result decides how `summary` reads the tests.
+- `models.ssf.track_memory`: terms of memory by age beside step-selection choice tables (`layers_memory.parquet`, map_swirl
+  `own_join`): own places of the last weeks, of this season in earlier years and of other seasons, earlier years of other animals,
+  regularly used sites, conditions about a month ago and usual ones, and the average year. Only fixes before the step are used.
+- `models.irl.lenses`: optional `only: <column>` of a question, to read it on the steps where that column is above 0.
+- `telemetry.course_correction`: what a travelling animal knows about its position. Reaction to past sideways pushes of the currents
+  (`push`: aims at home anew, keeps its heading, returns to its line; checked by swapped pushes, other years and simulated animals in
+  `gate`), precision of the course against distance to home (`aim`), and the pull of its own earlier route against routes of others
+  (`route`).
 - `models.ssf.step_views`: continuous views of the environment and of the decision context beside step-selection choice tables
   (`layers_views.parquet`, joined with map_swirl `own_join`), as the marine `cell_views` on drawn cells: mean along the straight
   path (`pa_`), front size (`fr_`), gradient along the move (`up_`), closeness to the decayed mean of recent start conditions
