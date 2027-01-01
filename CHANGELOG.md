@@ -106,6 +106,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 - `telemetry.audit`: `export.method: chain` follows each fix by the next one at the timestep (+- tolerance). Fixed slots
+- `models.irl.destination_reward`: `simulate` stopped at the first SWIRL model with a memory view (two variables shared a name). It now also
+  saves after every model, so a stopped run goes on with the models that are missing.
   (still the default) alias with collars on a nearby schedule, e.g. 7 h or 9 h collars in an 8 h export.
 - `env_data_format`: the merged state maps appear only when complete.
 - `terrestrial_env`: with `gap_fill`, `ndvi_anomaly` uses the climatology of the date each value was observed. It used

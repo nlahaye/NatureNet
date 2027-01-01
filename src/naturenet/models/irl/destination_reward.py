@@ -997,11 +997,11 @@ def walk(P, m, z, trips, n, seed):
         sp[:N] = np.maximum(rc.km(la[:N], lo[:N], la1, lo1), 1.0)
         la[:N], lo[:N] = la1, lo1
         path[:, :N, q + 1] = la1, lo1
-        for x, (mm, S, Nw, dec) in mem.items():                   # what it has had: the new position in the next step's scene
-            h = V.here(x, la1, lo1, scen[x][tid[:N], q + 1])
+        for v, (mm, had, Nw, dec) in mem.items():                 # what it has had: the new position in the next step's scene
+            h = V.here(v, la1, lo1, scen[v][tid[:N], q + 1])
             k = np.isfinite(h)
-            S[:N], Nw[:N] = dec * S[:N] + np.where(k, h, 0), dec * Nw[:N] + k
-            mm[:N] = np.where(Nw[:N] > 0, S[:N] / np.maximum(Nw[:N], 1e-9), mm[:N])
+            had[:N], Nw[:N] = dec * had[:N] + np.where(k, h, 0), dec * Nw[:N] + k
+            mm[:N] = np.where(Nw[:N] > 0, had[:N] / np.maximum(Nw[:N], 1e-9), mm[:N])
     return path.reshape(2, len(trips), n, -1)
 
 
@@ -1074,6 +1074,16 @@ def simulate(cfg, k, split, fold):
             json.dump(fits, f)
         os.replace(rec + ".tmp", rec)
         return
+    part, prec = os.path.join(od, "simulated.part.parquet"), os.path.join(od, "simulated.part.json")
+    kept = None
+    if os.path.exists(part) and os.path.exists(prec):             # models finished by a run that stopped, if their fits are unchanged
+        with open(prec) as f:
+            pseen = json.load(f)
+        kept = pd.read_parquet(part)
+        kept = kept[kept["model"].isin([m for m in redo if pseen.get(m) == fits[m]])]
+        redo = [m for m in redo if m not in set(kept["model"])]
+        if len(kept):
+            print(f"kept from the last run: {sorted(set(kept['model']))}")
     print(f"simulating {redo}", flush=True)
     P = Problem(cfg, k, split, fold)
     trips = stretches(P, int(c["simulate"]["min_steps"]))
@@ -1087,18 +1097,28 @@ def simulate(cfg, k, split, fold):
         out = [judge(P, crowd(P, trips, n, seed), trips, days, routes).assign(model="crowd_map")]
         if old is not None:
             out.append(old[~old["model"].isin(redo + ["crowd_map"])].drop(columns="fold"))
+    new = [kept.drop(columns="fold", errors="ignore")] if kept is not None and len(kept) else []
     for name in redo:
         q = np.load(os.path.join(od, name + ".npz"))
         m = Model(P, specs(cfg, split)[name], float(q["gamma"]), q["scale"])
-        out.append(judge(P, walk(P, m, q["z"], trips, n, seed), trips, days, routes).assign(model=name))
-        a = out[-1]
+        new.append(judge(P, walk(P, m, q["z"], trips, n, seed), trips, days, routes).assign(model=name))
+        a = new[-1]
+        got = pd.concat(new, ignore_index=True)
+        got.to_parquet(part + ".tmp", index=False)
+        os.replace(part + ".tmp", part)
+        with open(prec + ".tmp", "w") as f:
+            json.dump({m: fits[m] for m in got["model"].unique()}, f)
+        os.replace(prec + ".tmp", prec)
         print(f"{name}: " + ", ".join(f"day {d} {g['energy_km'].mean():.0f} km" for d, g in a[a["day"] > 0].groupby("day"))
               + f"; latitude {a.loc[a['day'] == 0, 'lat_error'].mean():+.1f}", flush=True)
-    pd.concat(out, ignore_index=True).assign(fold=fold).to_parquet(done + ".tmp", index=False)
+    pd.concat(out + new, ignore_index=True).assign(fold=fold).to_parquet(done + ".tmp", index=False)
     os.replace(done + ".tmp", done)
     with open(rec + ".tmp", "w") as f:
         json.dump(fits, f)
     os.replace(rec + ".tmp", rec)
+    for f in (part, prec):
+        if os.path.exists(f):
+            os.remove(f)
 
 
 # ---------------------------------------------------------------- report
