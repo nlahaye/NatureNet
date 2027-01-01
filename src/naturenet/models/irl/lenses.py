@@ -25,7 +25,8 @@ A lens that does not hold is not shown to be wrong: these steps, in this form, d
 Config::
 
     lenses:
-      runs: {fitted: .../plan21/<ds>_fitted.yaml, new: .../plan21/<ds>_new.yaml}   # map_swirl configs (after --summary)
+      runs: {fitted: .../plan21/<ds>_fitted.yaml, new: .../plan21/<ds>_new.yaml}   # map_swirl configs (after --summary); a list
+                                       # is read as one run (new: [south_to_north, north_to_south]: every animal scored once)
       reference: stay_rate_k1
       views:
         step_selection: {model: measured_k1, what: "habitat and movement, one behaviour"}
@@ -73,12 +74,30 @@ def steps_with(ch, col):
     return np.nan_to_num(ch.first[col].to_numpy(float)) > 0 if col in ch.first else None
 
 
-def compare(tab, ch, a, b, part, nb, seed, keep=None):
+class Scored:
+    """The scored steps of one or more runs, one below the other: scores per model, animals, and columns known before the step."""
+
+    def __init__(self, got):
+        self.chs, tabs = [c for c, _ in got], [t for _, t in got]
+        self.tab = {p: pd.concat([t[p] for t in tabs], ignore_index=True) for p in tabs[0]}
+        self.on = [np.ones(c.n, bool) if c.new is None else c.new for c in self.chs]
+        self.uid = np.concatenate([c.uid[o] for c, o in zip(self.chs, self.on)])
+
+    def settings(self):
+        S = [{k: x[o] for k, x in settings(c).items()} for c, o in zip(self.chs, self.on)]
+        out = {k: np.concatenate([s.get(k, np.zeros(o.sum(), bool)) for s, o in zip(S, self.on)]) for k in dict.fromkeys(sum(map(list, S), []))}
+        return {k: v for k, v in out.items() if v.sum() >= 100}
+
+    def steps_with(self, col):
+        k = [steps_with(c, col) for c in self.chs]
+        return None if any(x is None for x in k) else np.concatenate([x[o] for x, o in zip(k, self.on)])
+
+
+def compare(tab, uid, a, b, part, nb, seed, keep=None):
     """Gain of model a over b per step and its interval over animals, on the steps both scored (and in ``keep``)."""
     t = tab[part]
     if a not in t or b not in t:
         return None
-    uid = ch.uid if ch.new is None else ch.uid[ch.new]
     d = (t[a] - t[b]).to_numpy()
     ok = np.isfinite(d) if keep is None else np.isfinite(d) & keep
     if ok.sum() < 20:
@@ -110,35 +129,36 @@ def read(cfg):
     part_of = lambda *vs: "bin" if any((views.get(v) or {}).get("part") == "bin" for v in vs) else "total"
     out, qrows, where, modes = {v: dict(what=o.get("what", ""), model=o["model"]) for v, o in views.items()}, [], [], []
     seen = 0
-    for run, path in L["runs"].items():
-        if not os.path.exists(path):
-            print(f"WARNING: no config {path}; {run} left out")
-            continue
-        with open(path) as f:
-            rc = yaml.safe_load(f)
-        ch, tab = run_scores(rc)
-        if ch is None:
+    for run, paths in L["runs"].items():
+        got = []
+        for path in [paths] if isinstance(paths, str) else paths:
+            if not os.path.exists(path):
+                print(f"WARNING: no config {path}; {run} left out")
+                break
+            with open(path) as f:
+                rc = yaml.safe_load(f)
+            got.append(run_scores(rc))
+        if not got or got[-1][0] is None or len(got) < (1 if isinstance(paths, str) else len(paths)):
             continue
         seen += 1
+        R, ch = Scored(got), got[0][0]
+        tab, uid = R.tab, R.uid
         have = set(tab["total"].columns)
         for v, o in views.items():
             if o["model"] not in have:
                 print(f"WARNING: {run}: no scores of {o['model']} ({v}); left out")
                 continue
-            out[v][run] = compare(tab, ch, o["model"], ref, part_of(v), nb, seed)
-        S = settings(ch)
-        if ch.new is not None:
-            S = {k: x[ch.new] for k, x in S.items() if x[ch.new].sum() >= 100}
+            out[v][run] = compare(tab, uid, o["model"], ref, part_of(v), nb, seed)
+        S = R.settings()
         for q in L.get("questions") or []:
             a, b = model_of(q["view"]), model_of(q["against"])
             keep = None
             if q.get("only"):
-                keep = steps_with(ch, q["only"])
+                keep = R.steps_with(q["only"])
                 if keep is None:
                     print(f"WARNING: {run}: {q['name']}: no column {q['only']}; not answered")
-                    keep = np.zeros(ch.n, bool)
-                keep = keep if ch.new is None else keep[ch.new]
-            c = compare(tab, ch, a, b, part_of(q["view"], q["against"]), nb, seed, keep)
+                    keep = np.zeros(len(uid), bool)
+            c = compare(tab, uid, a, b, part_of(q["view"], q["against"]), nb, seed, keep)
             qrows.append(dict(name=q["name"], ask=q.get("ask", ""), view=q["view"], against=q["against"], animals=run, only=q.get("only", ""),
                               **({} if c is None else dict(c, ci_low=c["ci95"][0], ci_high=c["ci95"][1])), missing=c is None))
             if c is None:
@@ -146,14 +166,13 @@ def read(cfg):
             for s, k in S.items():                                     # intervals widened for the number of settings
                 t = tab[part_of(q["view"], q["against"])]
                 d = (t[a] - t[b]).to_numpy()
-                uid = ch.uid if ch.new is None else ch.uid[ch.new]
                 ok = k & np.isfinite(d) & (True if keep is None else keep)
                 if ok.sum() < 50:
                     continue
                 g, ci = gain(d[ok], uid[ok], draws(uid[ok], nb, seed), 0.025 / len(S))
                 where.append(dict(name=q["name"], view=q["view"], against=q["against"], animals=run, setting=s, gain=g, low=ci[0], high=ci[1],
                                   clear=bool(ci[0] > 0 or ci[1] < 0), n_steps=int(ok.sum()), n_animals=len(np.unique(uid[ok]))))
-        if ch.new is None:                                             # do lenses with modes group the same steps? (fitted animals)
+        if ch.new is None and len(got) == 1:                           # do lenses with modes group the same steps? (fitted animals)
             hm = {v: held_modes(ch, rc, o["model"]) for v, o in views.items() if o["model"] in have}
             hm = {v: m for v, m in hm.items() if m is not None}
             idx, rng = sum([[np.flatnonzero(t & (ch.uid == u)) for u in np.unique(ch.uid[t])] for t in ms.folds_of(ch, rc)], []), np.random.default_rng(seed)

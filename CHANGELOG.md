@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.irl.map_swirl`: `new_uids: <pattern>` (animals of one table, for example one study area, are scored and the others fitted) and
+  `pool: <manifest>` (two kinds of animals fitted together, columns `kind_a` / `kind_b`, movement terms `<term>_by` of the second kind's own).
+- `models.irl.lenses`: a run may be a list of configs read as one (both directions of a transfer).
+- `models.irl.animal_readings`: finished fits read against age and other traits, time on the collar, unusual years, species, human-influence
+  weights of single animals, fate, and whether modes mean the same in two species.
+- `models.ssf.class_columns`: SIT-FUSE, k-means and shuffled classes beside choice tables (`layers_classes.parquet`).
+- `models.ssf.snow_predators`: nested and mixture choice models of published snow and predator step tables without coordinates.
 - `telemetry.route_memory`: what migrating land animals keep of earlier years: own route against the routes of others and a mirrored
   route (`route`), keeping to one line against reordered moves (`line`), own dates against the calendar (`dates`), each first tried on
   simulated animals (`known`), whose result decides how `summary` reads the tests.

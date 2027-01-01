@@ -77,6 +77,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 
 import numpy as np
@@ -168,6 +169,10 @@ class Choices:
         if cc:
             out["clock"] = np.stack([v * f[c].to_numpy(float)[:, None] for c in cc for v in ((1 - go)[None], (mid * go)[None])], 2)
             names["clock"] = [f"{v}_x_{c}" for c in cc for v in ("stay", "distance")]
+        if "kind_b" in f:                                     # two kinds of animals in one table (``pool``): own movement for the second
+            b = f["kind_b"].to_numpy(float)[:, None, None]
+            for k in list(out):
+                out[f"{k}_by"], names[f"{k}_by"] = out[k] * b, [f"{n}_x_kind_b" for n in names[k]]
         return {k: v.astype(np.float32) for k, v in out.items()}, names
 
     def slow(self, days):
@@ -732,12 +737,26 @@ def add_animals(tab, manifest, edges_km, own=()):
 
 
 def load(cfg):
+    """Optional: ``new_animals`` (a second table, scored but not fitted), ``new_uids`` (the same from one table: animals whose name matches
+    this pattern are scored, all others fitted), ``pool`` (a second table fitted together with the first; columns kind_a / kind_b mark
+    the first / second, and the movement terms get a ``_by`` version of their own for the second)."""
     man = json.load(open(cfg["manifest"]))
     tab = read_table(cfg.get("choices") or man["choices"])
     tab = join_own(tab, cfg["manifest"], cfg.get("own_join"))
     rc, uids = man["ring_candidates"], None
+    if cfg.get("pool"):
+        tab, second = add_animals(tab, cfg["pool"], rc["ring_edges_km"], cfg.get("own_join"))
+        tab["kind_b"] = tab["uid"].astype(str).isin(second).astype(np.float32)
+        tab["kind_a"] = 1 - tab["kind_b"]
     if cfg.get("new_animals"):
         tab, uids = add_animals(tab, cfg["new_animals"], rc["ring_edges_km"], cfg.get("own_join"))
+    if cfg.get("new_uids"):
+        if uids:
+            raise ValueError("give new_animals or new_uids, not both")
+        every = tab["uid"].astype(str).unique()
+        uids = {u for u in every if re.search(cfg["new_uids"], u)}
+        if not uids or len(uids) == len(every):
+            raise ValueError(f"new_uids {cfg['new_uids']!r} matches {len(uids)} of {len(every)} animals")
     tab = join_tables(tab, cfg.get("join"))
     req = cfg.get("require") or []
     lost = [c for c in req if c not in tab]
@@ -797,7 +816,8 @@ def _key(ch, spec, cfg, extra):
     s = json.dumps([spec, g, extra, x, ch.n, cfg.get("switching"), cfg.get("n_folds"), cfg.get("seed"), cfg.get("l2_grid"), cfg.get("n_starts"),
                     cfg.get("max_iter"), sorted(cfg.get("require") or [])] + ([cfg["fold_by"]] if cfg.get("fold_by") else [])
                    + ([bool(cfg.get("grow")), cfg.get("max_iter_more")] if extra > 2 and (cfg.get("grow") or cfg.get("max_iter_more")) else [])
-                   + (["new_animals"] if cfg.get("new_animals") else []) + _content(ch, added_columns(spec, cfg)), sort_keys=True, default=str)
+                   + (["new_animals"] if cfg.get("new_animals") else []) + ([f"new_uids {cfg['new_uids']}"] if cfg.get("new_uids") else [])
+                   + (["pool"] if cfg.get("pool") else []) + _content(ch, added_columns(spec, cfg)), sort_keys=True, default=str)
     return hashlib.sha1(s.encode()).hexdigest()[:16]
 
 
