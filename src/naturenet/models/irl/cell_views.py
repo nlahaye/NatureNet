@@ -14,6 +14,11 @@ Config (``views`` in the destination yaml; a model uses one with the term ``view
       encoder:     {cells: sitfuse, columns: ["emb_*"]}             # SIT-FUSE encoder output (environment.point_cells)
       soft_states: {cells: sitfuse, columns: ["head_*"]}            # its cluster probabilities, the soft version of the label
 
+      fronts_mean: {of: fronts, average: {days: 15}, until_day: 12} # the average of other years, only in the first 12 days
+
+``average``: every scene is replaced by the mean of the scenes of OTHER years within ``days`` of its day of the year: what an
+animal could know without seeing this year's ocean. ``until_day``: the features are 0 from this day of the trip on (middle of the
+day bin), so the view describes the departure only.
 ``cells`` names a file of ``cells`` in the reward yaml (cell_stack or point_cells layout); ``columns``: names or patterns, all
 by default. ``of`` copies another view; its own keys win.
 
@@ -111,10 +116,11 @@ def gradients(X, g):
 class CellViews:
     """Features of the views at candidate cells (full-grid ids), for observed steps and simulated moves."""
 
-    def __init__(self, views, cells, grid, steps, train, seed=0):
+    def __init__(self, views, cells, grid, steps, train, seed=0, step=None):
         self.spec, self.cells, self.g, self.s = resolve(views or {}), cells, grid, steps
         self.train = np.asarray(train)
         self.seed, self._f, self._sc, self._mem = int(seed), {}, {}, {}
+        self.step = float(step) if step else None
         self.slat, self.slon = steps["lat"].to_numpy(float), steps["lon"].to_numpy(float)
         sc = self.g.cell(self.slat, self.slon)
         self.scell = np.where((sc >= 0) & self.g.water[np.clip(sc, 0, None)], sc, -1)
@@ -125,10 +131,33 @@ class CellViews:
     def _col(self, v):
         return "t_wrong" if v.get("wrong_year") else "t"
 
+    def _day(self, idx):
+        d = self.s["trip_day"].to_numpy(float)[idx]
+        return (np.floor(d / self.step) + 0.5) * self.step if self.step else d
+
+    def average(self, X, t, days):
+        """Mean of the scenes of other years at the same time of year; dates of the scenes from the steps that use them."""
+        q = self.s.drop_duplicates("t").set_index("t")["time_start"].reindex(t)
+        day, year = q.dt.dayofyear.to_numpy(float), q.dt.year.to_numpy(float)
+        out, few = np.full_like(X, np.nan), 0
+        for i in np.flatnonzero(np.isfinite(day)):
+            d = np.abs(day - day[i])
+            j = np.flatnonzero((np.minimum(d, 365.25 - d) <= days) & (year != year[i]))
+            if not len(j):
+                few += 1
+                continue
+            v = X[j]
+            n = np.isfinite(v).sum(0)
+            out[i] = np.where(n > 0, np.nansum(v, 0) / np.maximum(n, 1), np.nan)
+        if few:
+            print(f"WARNING: {few} scenes have no other year within {days:g} days of their date; their average is missing")
+        return out
+
     def field(self, name):
         """Standardised fields of a view: dict(X, gn, ge, row (scene id -> row), names, cols)."""
         v = self.spec[name]
-        key = (v["cells"], tuple(v.get("columns") or ()), self._col(v), bool(v.get("gradient")))
+        key = (v["cells"], tuple(v.get("columns") or ()), self._col(v), bool(v.get("gradient")),
+               float((v.get("average") or {}).get("days", 15)) if v.get("average") is not None else None)
         if key in self._f:
             return self._f[key]
         if v["cells"] not in self.cells:
@@ -140,6 +169,10 @@ class CellViews:
         X = np.asarray(z["X"][:, :, cols], np.float32)
         t = np.asarray(z["t"]).astype(np.int64)
         row = {int(a): i for i, a in enumerate(t)}
+        if key[4] is not None:
+            if v.get("wrong_year"):
+                raise SystemExit(f"STOP: view {name}: average and wrong_year exclude each other")
+            X = self.average(X, t, key[4])
         used = np.isin(t, self.s[self._col(v)].to_numpy()[self.train])
         w = self.g.water
         ref = X[used][:, w] if used.any() else X[:, w]
@@ -177,12 +210,16 @@ class CellViews:
         return np.array([r.get(int(t), -1) for t in np.asarray(scenes)], np.int64)
 
     # ---- raw features
-    def raw(self, name, la, lo, cand, ok, scenes, mem=None, start=None):
+    def raw(self, name, la, lo, cand, ok, scenes, mem=None, start=None, day=None):
         """(n, C, F) unscaled features. cand: full-grid ids (n, C); ok: usable; scenes: scene ids (n,); mem: (n, F) or None;
-        start: full-grid cell of the animal (-1 = unknown)."""
+        start: full-grid cell of the animal (-1 = unknown); day: of the trip."""
         v, f = self.spec[name], self.field(name)
         r = self.rows(name, scenes)
         has = r >= 0
+        if v.get("until_day") is not None:
+            if day is None:
+                raise SystemExit(f"STOP: view {name}: until_day needs the day of the trip")
+            has = has & (np.asarray(day) < float(v["until_day"]))
         rr = np.clip(r, 0, None)
         c = np.clip(cand, 0, None)
         X, n, C = f["X"], *cand.shape
@@ -225,6 +262,8 @@ class CellViews:
         if name not in self._sc:
             s = self.s
             tr = self.train[s["rep"].to_numpy()[self.train] == 0] if "rep" in s else self.train
+            if self.spec[name].get("until_day") is not None:      # scaled on the steps it acts on
+                tr = tr[self._day(tr) < float(self.spec[name]["until_day"])]
             rng = np.random.default_rng(self.seed + 11)
             i = np.sort(rng.choice(tr, min(4000, len(tr)), replace=False)) if len(tr) else tr
             x = self._steps_raw(name, i, cand_of(i))
@@ -269,22 +308,26 @@ class CellViews:
         v = self.spec[name]
         mem = self.memory(name)
         return self.raw(name, self.slat[idx], self.slon[idx], cand, cand >= 0, self.s[self._col(v)].to_numpy()[idx],
-                        None if mem is None else mem[idx], self.scell[idx])
+                        None if mem is None else mem[idx], self.scell[idx], self._day(idx))
 
     def steps(self, name, idx, cand, cand_of):
         """(n, C, F) scaled features of observed steps idx; cand: full-grid ids (-1 = not usable)."""
         m, sd = self.scale(name, cand_of)
         x = (self._steps_raw(name, idx, cand) - m) / sd
         x[cand < 0] = 0
+        if self.spec[name].get("until_day") is not None:
+            x[self._day(np.asarray(idx)) >= float(self.spec[name]["until_day"])] = 0
         return x.astype(np.float32)
 
-    def moves(self, name, la, lo, cand, ok, scenes, mem, cand_of):
+    def moves(self, name, la, lo, cand, ok, scenes, mem, cand_of, day=None):
         """The same for simulated positions; mem: (n, F) remembered means or None."""
         m, sd = self.scale(name, cand_of)
         st = self.g.cell(la, lo)
         st = np.where((st >= 0) & self.g.water[np.clip(st, 0, None)], st, -1)
-        x = (self.raw(name, la, lo, cand, ok, scenes, mem, st) - m) / sd
+        x = (self.raw(name, la, lo, cand, ok, scenes, mem, st, day) - m) / sd
         x[~ok] = 0
+        if self.spec[name].get("until_day") is not None:
+            x[np.asarray(day) >= float(self.spec[name]["until_day"])] = 0
         return x.astype(np.float32)
 
     def here(self, name, la, lo, scenes):

@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.irl.departure`: terms of the first days of a trip for `destination_reward` (`depart:heading` one shared compass course,
+  `depart:coast` following a coast line, `depart:offshore` only away from it, `start_own` / `goal_own` the animal's own earlier trips, `_other` those of other animals) and
+  stage `summary`, which reads the miss, course and score of the first days and the simulated trips by trip type.
+- `models.irl.cell_views`: `average` (the same season of other years instead of the actual date) and `until_day` (a view that acts only
+  in the first days of a trip).
+- `models.irl.destination_reward`: `reuse` takes a list of earlier runs; `states` in a model limits it to some numbers of states.
 - `models.irl.map_swirl`: `new_uids: <pattern>` (animals of one table, for example one study area, are scored and the others fitted) and
   `pool: <manifest>` (two kinds of animals fitted together, columns `kind_a` / `kind_b`, movement terms `<term>_by` of the second kind's own).
 - `models.irl.lenses`: a run may be a list of configs read as one (both directions of a transfer).
@@ -105,6 +111,8 @@ All notable changes to this project are documented here. The format follows
   channels that block it. Read-only; run after `assemble` and before training.
 
 ### Fixed
+- `models.irl.destination_reward simulate`: terms of single animals (`route_own` and others) act in every mode when modes have their own
+  rewards; before, only the weight of the first mode was used. Runs so far had no such model.
 - `telemetry.audit`: `export.method: chain` follows each fix by the next one at the timestep (+- tolerance). Fixed slots
 - `models.irl.destination_reward`: `simulate` stopped at the first SWIRL model with a memory view (two variables shared a name). It now also
   saves after every model, so a stopped run goes on with the models that are missing.

@@ -19,6 +19,8 @@ Every model starts from the movement states (HMM with K states, layered_reward h
                  destination        log share of the training animals in this area on this day of their trip
                  route_own / _other log km to the animal's other training trips / to those of similar animals (split repeat)
                  place_own / _other log km to where it was / they were on the same day of the same type of trip (split repeat)
+                 depart:heading, depart:coast   shared course or coast of the first days (departure)
+                 start_own / _other, goal_own / _other   first days and farthest point of earlier trips (departure; split repeat)
   gammas         planning. V is the value of a cell for the moves after this one. It is solved backwards through the days of the trip,
                  so the animal knows how homing and destination change with the season:
                      V(day) = log sum_s' K(s' | s) exp( r(s', day + 1) + g V(s', day + 1) )
@@ -68,7 +70,9 @@ views_read  after fit (stage views per fold, then views_summary), the views read
                       movement states, so labels match; adjusted = 0 as after shifting one in time within the animal, 1 always
            weights    the view weights per mode and fold, and how often they keep their sign
          A view that does not stand is not shown to be wrong: these steps, in this form of reward, do not show what it adds.
-reuse    {dir, models}: fits copied from an earlier run where the forward settings change nothing (they are simulated again).
+reuse    {dir, models}, or a list of them: fits copied from earlier runs where the forward settings change nothing (they are
+         simulated again).
+models   ``states: [3, 4]`` in a model limits it to these numbers of movement states.
 compare_with  {label: {dir, suffix}}: summary sets the tables of those runs beside these ones (forward_check_*_<label>.csv).
 
 refine   continues fits that did not converge (``refine.models``) and tries more discounts (``refine.gammas``) for the planning
@@ -98,11 +102,12 @@ from naturenet.models.ssf.run_choice_benchmark import grouped_bootstrap_gain
 from naturenet.telemetry.provenance import code_versions, now_utc
 
 from . import cell_views as cv
+from . import departure as dp
 from . import layered_reward as lr
 from . import run_cell_reward as rc
 from .cell_reward import R_KM, kernel
 
-PERSONAL = ("route_own", "route_other", "place_own", "place_other")
+PERSONAL = ("route_own", "route_other", "place_own", "place_other") + dp.OWN
 NEG = -1e9
 
 
@@ -175,7 +180,7 @@ class Problem:
     """Steps, candidate cells and maps by (group, trip type, colony) and day bin for one split and fold."""
 
     def __init__(self, cfg, k, split, fold):
-        self.cfg, self.c = cfg, cfg["destination"]
+        self.cfg, self.c, self.k, self.split = cfg, cfg["destination"], k, split
         self.fw = self.c.get("forward") or {}
         self.H = int(self.fw.get("lookahead_headings", 0) or 0)
         base = lr.with_states(cfg, k)
@@ -248,7 +253,8 @@ class Problem:
     # ---- views of the environment (cell_views): per step, by the scene of its date
     def views(self):
         if self._views is None:
-            self._views = cv.CellViews(self.c.get("views"), self.D.cells, self.D.g, self.s, self.tr, int(self.cfg.get("seed", 0)))
+            self._views = cv.CellViews(self.c.get("views"), self.D.cells, self.D.g, self.s, self.tr, int(self.cfg.get("seed", 0)),
+                                      step=self.step)
         return self._views
 
     def cand_full(self, idx):
@@ -319,6 +325,10 @@ class Problem:
                 v = [d[int(a), int(b)] for a, b in zip(k["cf"], k["pm"])]
                 out.append(np.stack([q[0] if x == "destination" else np.broadcast_to(q[1], q[0].shape) for q in v])[..., None])
                 names.append(x)
+            elif x in dp.TERMS:
+                v, nm = dp.maps(self, x)
+                out.append(v)
+                names += nm
             else:
                 raise SystemExit(f"STOP: unknown term {x}")
         X = np.concatenate([np.asarray(v, np.float32) for v in out], 3) if out else np.zeros((len(k), self.nb, self.W, 0), np.float32)
@@ -328,6 +338,9 @@ class Problem:
     def personal(self, term):
         """route_*: uid -> (W,), place_*: uid -> (bins, W); zeros where the animal has no such trip."""
         if term in self._personal:
+            return self._personal[term]
+        if term in dp.OWN:
+            self._personal.update(dp.personal(self))
             return self._personal[term]
         s = self.s[self.s["rep"] == 0]
         t = s.drop_duplicates("uid").set_index("uid")
@@ -718,8 +731,9 @@ class Model:
         return torch.logsumexp(pr + le, 1), (pr.exp() * no).sum(1), (pr.exp() * ea).sum(1), pr.exp()
 
 
-def specs(cfg, split):
-    return {n: m for n, m in cfg["destination"]["models"].items() if split in m.get("splits", ["animal"])}
+def specs(cfg, split, k=None):
+    return {n: m for n, m in cfg["destination"]["models"].items() if split in m.get("splits", ["animal"])
+            and (k is None or not m.get("states") or int(k) in [int(x) for x in m["states"]])}
 
 
 def save(path, **k):
@@ -730,22 +744,26 @@ def save(path, **k):
 def fit(cfg, k, split, fold, only=None):
     od = model_dir(cfg, k, split, fold)
     os.makedirs(od, exist_ok=True)
-    todo = specs(cfg, split)
+    todo = specs(cfg, split, k)
     if only:
         need = todo[only].get("start") if only in todo else None  # a model started from another one needs that fit first
         todo = {n: m for n, m in todo.items() if n in (only, need)}
         if not todo:
             raise SystemExit(f"STOP: the split {split} has no model {only}")
-    ru, sp = cfg["destination"].get("reuse") or {}, specs(cfg, split)
-    for n in [n for n in ru.get("models", []) if n in sp and not os.path.exists(os.path.join(od, n + ".parquet"))]:
-        src = os.path.join(ru["dir"], f"k{k}", split, f"fold{fold}", n)    # fits the forward settings do not change
+    ru, sp, src = cfg["destination"].get("reuse") or [], specs(cfg, split, k), {}
+    for r in [ru] if isinstance(ru, dict) else ru:                # fits the forward settings do not change; the last folder that has one
+        for n in r.get("models", []):
+            q = os.path.join(r["dir"], f"k{k}", split, f"fold{fold}", n)
+            if n not in src or all(os.path.exists(q + e) for e in (".npz", ".parquet")):
+                src[n] = q
+    for n, src in [(n, q) for n, q in src.items() if n in sp and not os.path.exists(os.path.join(od, n + ".parquet"))]:
         if all(os.path.exists(src + e) for e in (".npz", ".parquet")):
             for e in (".npz", ".parquet"):                        # whole files only: other jobs of the fold may look
                 shutil.copy2(src + e, os.path.join(od, f"{n}.{os.getpid()}.tmp"))
                 os.replace(os.path.join(od, f"{n}.{os.getpid()}.tmp"), os.path.join(od, n + e))
             print(f"{n}: reused from {src}")
-        else:
-            print(f"WARNING: {n} not in {ru['dir']}: fitted here")
+        elif n in todo:
+            print(f"WARNING: no {src}.npz: fitted here")
     if all(os.path.exists(os.path.join(od, n + ".parquet")) for n in todo):
         print(f"exists: all models in {od}")
         return
@@ -783,6 +801,10 @@ def fit(cfg, k, split, fold, only=None):
 def test_info(P):
     info = P.s.iloc[P.te][["ctx", "uid", "group_id", "trip_year", "trip_day", "pm"]].rename(columns=dict(ctx="stratum_id", group_id="group"))
     same = P.s.iloc[P.tr][["group_id", "pm"]].astype(str).agg("|".join, axis=1).unique()
+    h = P.s.iloc[P.te]
+    info["home"] = h["home_lat"].round().astype(int).astype(str) + " " + h["home_lon"].round().astype(int).astype(str)
+    if any(t in dp.OWN for m in specs(P.cfg, P.split, P.k).values() for t in m.get("terms") or []):
+        info["has_earlier"] = info["uid"].isin(set(P.personal("start_own"))).to_numpy()
     info["same_type"] = P.s.iloc[P.te][["group_id", "pm"]].astype(str).agg("|".join, axis=1).isin(set(same)).to_numpy()
     return info
 
@@ -815,7 +837,7 @@ def write(P, od, name, m, x, rep, info, fold):
 def refine(cfg, k, split, fold, only=None):
     """Continue fits that did not converge and try more discounts; see the module notes."""
     c, od = cfg["destination"], model_dir(cfg, k, split, fold)
-    r, sp = c.get("refine") or {}, specs(cfg, split)
+    r, sp = c.get("refine") or {}, specs(cfg, split, k)
     todo = [n for n in r.get("models", []) if n in sp and (only is None or n == only)]
     if not todo:
         raise SystemExit(f"STOP: nothing to refine for {split}" + (f" called {only}" if only else ""))
@@ -945,14 +967,15 @@ def walk(P, m, z, trips, n, seed):
                 v = v + U[torch.as_tensor(gid[i][:, None], device=dev), torch.as_tensor(b[i][:, None], device=dev), torch.as_tensor(ch, device=dev)]
             v = v.cpu().numpy().astype(float)
             for e, r in enumerate(per):
-                w = float(p["th"][0, m.nm + m.nf + e])
+                w = p["th"][:, m.nm + m.nf + e].cpu().numpy().astype(float)     # one weight, or one per mode
                 for t in np.unique(tid[i]):
                     k = np.flatnonzero(tid[i] == t)
                     y = r.get(trips[t]["uid"].iloc[0])
                     if y is not None:
-                        v[k, :, 0] += w * (y[ce[k]] if y.ndim == 1 else y[b[i][k][:, None], ce[k]])
+                        v[k] += (y[ce[k]] if y.ndim == 1 else y[b[i][k][:, None], ce[k]])[..., None] * w
             if m.vn:
-                E = np.concatenate([V.moves(x, la[i], lo[i], c, ok, scen[x][tid[i], q], mem[x][0][i] if x in mem else None, P.cand_full)
+                E = np.concatenate([V.moves(x, la[i], lo[i], c, ok, scen[x][tid[i], q], mem[x][0][i] if x in mem else None, P.cand_full,
+                                            (b[i] + .5) * P.step)
                                     for x in m.vn], 2)
                 v = v + E.astype(float) @ wv.T
             if m.act:
@@ -1052,7 +1075,7 @@ def judge(P, path, trips, days, routes):
 def simulate(cfg, k, split, fold):
     od, c = model_dir(cfg, k, split, fold), cfg["destination"]
     done, rec = os.path.join(od, "simulated.parquet"), os.path.join(od, "simulated.json")
-    names = [n for n, m in specs(cfg, split).items() if m.get("simulate", True)]
+    names = [n for n, m in specs(cfg, split, k).items() if m.get("simulate", True)]
     miss = [n for n in names if not os.path.exists(os.path.join(od, n + ".npz"))]
     if miss:
         print(f"WARNING: not fitted yet, left out: {miss}")
@@ -1090,7 +1113,7 @@ def simulate(cfg, k, split, fold):
     if not trips:
         raise SystemExit("STOP: no trip with enough unbroken steps")
     n, days, seed = int(c["simulate"]["n"]), c["simulate"]["days"], 100 * fold + int(cfg.get("seed", 0))
-    routes = P.personal("route_own") if split == "repeat" else None
+    routes = P.personal("route_own") if split == "repeat" and c["simulate"].get("routes", True) else None
     if old is not None and "crowd_map" in set(old["model"]):
         out = [old[~old["model"].isin(redo)].drop(columns="fold")]
     else:
@@ -1100,7 +1123,7 @@ def simulate(cfg, k, split, fold):
     new = [kept.drop(columns="fold", errors="ignore")] if kept is not None and len(kept) else []
     for name in redo:
         q = np.load(os.path.join(od, name + ".npz"))
-        m = Model(P, specs(cfg, split)[name], float(q["gamma"]), q["scale"])
+        m = Model(P, specs(cfg, split, k)[name], float(q["gamma"]), q["scale"])
         new.append(judge(P, walk(P, m, q["z"], trips, n, seed), trips, days, routes).assign(model=name))
         a = new[-1]
         got = pd.concat(new, ignore_index=True)
@@ -1139,7 +1162,7 @@ def summary(cfg, suffix=""):
             sc, si = [], []
             for f in range(int(cfg["splits"][split]["folds"])):
                 od = model_dir(cfg, k, split, f)
-                sc += [pd.read_parquet(p) for m in specs(cfg, split) if os.path.exists(p := os.path.join(od, m + ".parquet"))]
+                sc += [pd.read_parquet(p) for m in specs(cfg, split, k) if os.path.exists(p := os.path.join(od, m + ".parquet"))]
                 if os.path.exists(p := os.path.join(od, "simulated.parquet")):
                     si.append(pd.read_parquet(p))
             if not sc:
@@ -1147,7 +1170,7 @@ def summary(cfg, suffix=""):
                 continue
             d, z = pd.concat(sc, ignore_index=True), pd.concat(si, ignore_index=True) if si else pd.DataFrame(columns=["model", "day"])
             folds = d.groupby("model")["fold"].nunique()
-            bad = sorted(folds.index[folds < int(cfg["splits"][split]["folds"])]) + [m for m in specs(cfg, split) if m not in folds]
+            bad = sorted(folds.index[folds < int(cfg["splits"][split]["folds"])]) + [m for m in specs(cfg, split, k) if m not in folds]
             if bad:
                 print(f"WARNING: {k} states, {split}: folds missing for {bad}; left out")
                 unfinished += [f"{k} states, {split}: {m}" for m in bad]
@@ -1287,7 +1310,7 @@ def read_views(cfg, k, split, fold):
     prefer the same cells, and whether their modes group the same steps. See views_read in the module notes."""
     c, od = cfg["destination"], model_dir(cfg, k, split, fold)
     r = c.get("views_read") or {}
-    sp, want = specs(cfg, split), list(r.get("models") or [])
+    sp, want = specs(cfg, split, k), list(r.get("models") or [])
     have = [m for m in want if m in sp and os.path.exists(os.path.join(od, m + ".npz"))]
     if len(have) < len(want):
         print(f"WARNING: not fitted yet, left out: {sorted(set(want) - set(have))}")
