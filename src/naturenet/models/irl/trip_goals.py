@@ -18,9 +18,12 @@ Aims (stage aim; a layer on a finished model, whose weights stay as they are)
 
   Every trip has one of ``goals`` aims that it keeps; which one is not known beforehand and is learned from the steps made so far.
   goal       pulled to a place: after a push off the course it aims anew
-  heading    pulled along the compass course from home to that place: after a push it goes on parallel to the old course
+  course     holds the constant compass course (rhumb line) from home to that place: after a push it goes on parallel to the old course
+  course_reset   the same, but the course is taken once more, from where the animal is ``course_from`` days after departure
+  heading    holds the bearing with which the SHORTEST line to the place starts. Over thousands of km this passes the place on its
+             poleward side, so it is no fair rival of goal on long trips; kept for the runs that have it. Use course.
       P(trip) = sum_g p(g) prod_t P(step t | model, exp(w(window) * progress_g(cell))),  progress in 100 km
-  Aims are clusters of the farthest points of the training trips, by trip type. Both kinds have the same aims, shares and number
+  Aims are clusters of the farthest points of the training trips, by trip type. All kinds have the same aims, shares and number
   of weights (one per window of days and trip type), so only the geometry differs. The gain of either over its base model only says
   that trips differ; the comparison of the two says how they steer. A step is scored with the aims as known BEFORE it, simulated
   trips draw their aim from the shares.
@@ -30,6 +33,8 @@ Config (destination yaml)::
     trip_goals:
       near_km: 300            # a track ending closer to home than this has returned
       goals: 8
+      kinds: [goal, course, course_reset]     # without it: [goal, heading]
+      course_from: 12         # day on which course_reset takes its course again
       days: [12, 30, 60, 120, 180]       # ends of the windows of the aim weights (and of the reading)
       regions: {mexico: {lat: [0, 31]}}  # colonies read together; all others are called ``other``
       types: {"0": short, "1": long}
@@ -57,7 +62,7 @@ from scipy.optimize import minimize
 from . import departure as dp
 
 TERMS = ("deadline:date", "deadline:length")
-KINDS = ("goal", "heading")
+KINDS = ("goal", "heading", "course", "course_reset")
 YEAR = 365.25
 
 
@@ -158,7 +163,7 @@ def aim_windows(c):
 
 
 class Aims:
-    """Progress of a move towards every aim of its trip type (100 km), as goal or as heading."""
+    """Progress of a move towards every aim of its trip type (100 km), as a place or along a compass course."""
 
     def __init__(self, P, kind):
         if kind not in KINDS:
@@ -184,12 +189,16 @@ class Aims:
         w = aim_windows(P.c)
         self.win = np.array([next(i for i, (lo, hi) in enumerate(w) if lo <= d < hi) for d in self.day])
         self.nw = len(w)
+        self.again = self.day >= (float(o.get("course_from", 12)) if kind == "course_reset" else np.inf)     # by day bin
 
-    def course(self, pm, home_lat, home_lon):
-        """(n, aims) compass course (rad) from home to the aims."""
+    def course(self, pm, lat, lon):
+        """(n, aims) compass course (rad) from these places to the aims."""
         from .destination_reward import bearing
-        g = self.goals[pm]
-        return bearing(np.asarray(home_lat, float)[:, None], np.asarray(home_lon, float)[:, None], g[None, :, 0], g[None, :, 1])[1]
+        g, la, lo = self.goals[pm], np.asarray(lat, float)[:, None], np.asarray(lon, float)[:, None]
+        if self.kind == "heading":
+            return bearing(la, lo, g[None, :, 0], g[None, :, 1])[1]
+        up = [np.arctanh(np.sin(np.radians(x))) for x in (g[None, :, 0], la)]      # rhumb line: straight on a Mercator map
+        return np.arctan2(np.radians((g[None, :, 1] - lo + 180) % 360 - 180), up[0] - up[1])
 
     def progress(self, pm, g, la, lo, cell, course=None):
         """(n, C) for the aim g (one number, or one per row); cell: model cells."""
@@ -222,10 +231,16 @@ class Layer:
         self.pm, self.b = P.pm[self.idx], P.bin[self.idx]
         self.trip = pd.factorize(s["uid"].astype(str) + "|" + s["rep"].astype(str))[0]
         la, lo, c = s["lat"].to_numpy(float), s["lon"].to_numpy(float), self.cell.cpu().numpy()
+        fa, fo = s["home_lat"].to_numpy(float).copy(), s["home_lon"].to_numpy(float).copy()
+        i = np.flatnonzero(A.again[self.b])
+        if len(i):                                                # from the first step of the trip on or after that day
+            q = pd.DataFrame(dict(trip=self.trip[i], t=s["time_start"].to_numpy()[i], la=la[i], lo=lo[i])).sort_values("t", kind="stable")
+            q = q.groupby("trip")[["la", "lo"]].first().loc[self.trip[i]]
+            fa[i], fo[i] = q["la"].to_numpy(), q["lo"].to_numpy()
         F = np.zeros((A.G, *c.shape), np.float32)
         for pm in np.unique(self.pm):
             i = np.flatnonzero(self.pm == pm)
-            co = A.course(pm, s["home_lat"].to_numpy(float)[i], s["home_lon"].to_numpy(float)[i])
+            co = A.course(int(pm), fa[i], fo[i])
             for g in range(A.G):
                 F[g, i] = A.progress(int(pm), g, la[i], lo[i], c[i], co[:, g])
         self.F = torch.as_tensor(F, device=P.dev)
@@ -317,8 +332,14 @@ def tilt(A, W, lp, trips, n, seed):
         i = pm == k
         co[i] = A.course(int(k), hl[i], ho[i])[np.arange(i.sum()), g[i]]
 
+    old = np.ones(len(pm), bool)                                  # still on the course from home
+
     def add(i, la, lo, cell, b):
         out = np.zeros(cell.shape)
+        for k in np.unique(pm[i]):
+            j = np.flatnonzero((pm[i] == k) & old[i] & A.again[b])
+            co[i[j]] = A.course(int(k), la[j], lo[j])[np.arange(len(j)), g[i[j]]]
+            old[i[j]] = False
         for k in np.unique(pm[i]):
             j = np.flatnonzero(pm[i] == k)
             out[j] = W[k, A.win[b[j]]][:, None] * A.progress(int(k), g[i][j], la[j], lo[j], cell[j], co[i][j])
@@ -335,9 +356,9 @@ def aim(cfg, k, split, fold, base):
     src = os.path.join(od, base + ".npz")
     if not os.path.exists(src):
         raise SystemExit(f"STOP: not fitted yet: {src}")
-    names = {x: f"{base}_aim_{x}" for x in KINDS}
+    names = {x: f"{base}_aim_{x}" for x in settings(c).get("kinds") or KINDS[:2]}
     done = {x: os.path.join(od, n + ".sim.parquet") for x, n in names.items()}
-    todo = [x for x in KINDS if not (os.path.exists(done[x]) and os.path.getmtime(done[x]) > os.path.getmtime(src))]
+    todo = [x for x in names if not (os.path.exists(done[x]) and os.path.getmtime(done[x]) > os.path.getmtime(src))]
     if not todo:
         print(f"exists: aims on {base} in {od}")
         return

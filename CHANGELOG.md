@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.irl.trip_goals`: aims `course` (constant compass course, a rhumb line) and `course_reset` (taken again some days after departure),
+  chosen with `trip_goals.kinds`. The earlier rival `heading` held the starting bearing of the shortest line, which passes a far place on
+  its poleward side; comparisons of `goal` with `heading` on long trips should be read again with `course`.
 - `models.irl.trip_goals`: terms `deadline:date` and `deadline:length` for `destination_reward` (days late for the usual return if the animal
   goes home from a cell), stage `aim` (each trip keeps a hidden aim on top of a finished model, steered to as a place or as a compass
   course, with equal numbers of weights) and stage `summary` (date against length of trips, gains by window, type and region, simulated trips).
