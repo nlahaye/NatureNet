@@ -27,11 +27,14 @@ Every model starts from the movement states (HMM with K states, layered_reward h
                  so the animal knows how homing and destination change with the season:
                      V(day) = log sum_s' K(s' | s) exp( r(s', day + 1) + g V(s', day + 1) )
                  (K: movement states without a heading). The discount g is chosen on the training steps.
+                 deadline terms can stand beside a plan: they have a map per trip, so they act on the step and are not planned with.
   modes: own     map-based SWIRL: every movement state has its own reward (and plan), and the change of state depends on trip type
                  and day. A penalty keeps the modes together unless the steps say otherwise.
   actions: true  HIQL-style: no map at all, but free action values per mode for 8 directions and staying, by place (block) and season.
                  It is not the published HIQL code: the movement states are the reference policy here, so that it is scored on the
-                 same cells as the others. It can only know places that training animals visited.
+                 same cells as the others. It can only know places that training animals visited. With ``terms`` the action values
+                 are added to the reward of the terms and show what those leave unexplained. ``block_deg`` in a model overrides the
+                 size of its places; 360 = no places, one table of directions per mode, trip type and season (a compass).
 
 Destination and range never use the animal itself: training animals are scored with maps of the other training animals
 (``cross_fit`` groups), new animals with maps of all training animals. A known animal's own trips are not in its map either.
@@ -75,6 +78,7 @@ views_read  after fit (stage views per fold, then views_summary), the views read
 reuse    {dir, models}, or a list of them: fits copied from earlier runs where the forward settings change nothing (they are
          simulated again).
 models   ``states: [3, 4]`` in a model limits it to these numbers of movement states.
+use_models  [names]: only these of ``models``, for a run that ``extends`` another one with more models.
 compare_with  {label: {dir, suffix}}: summary sets the tables of those runs beside these ones (forward_check_*_<label>.csv).
 
 refine   continues fits that did not converge (``refine.models``) and tries more discounts (``refine.gammas``) for the planning
@@ -464,9 +468,9 @@ class Problem:
                                 float(self.fw.get("stay_km", 40)))
         return sectors(self.D.g, self.s["lat"].to_numpy(float)[idx], self.offcol[idx])
 
-    def place(self, lat, lon, pm, day):
-        """Index of block x season for the action values."""
-        b, g = float(self.c.get("block_deg", 5)), self.D.g
+    def place(self, lat, lon, pm, day, block=None):
+        """Index of block x season for the action values; block: degrees, default block_deg."""
+        b, g = float(block or self.c.get("block_deg", 5)), self.D.g
         ny, nx = int(np.ceil(g.ny * g.res / b)), int(np.ceil(g.nx * g.res / b))
         r = np.clip(((g.lat_max - np.asarray(lat)) / b).astype(int), 0, ny - 1)
         q = np.clip(((np.asarray(lon) - g.lon_min) / b).astype(int), 0, nx - 1)
@@ -504,8 +508,9 @@ class Model:
         self.terms = list(spec.get("terms") or [])
         self.X, self.names = P.maps(self.terms)
         self.pn = [t for t in self.terms if t in PERSONAL]
-        if self.pn and gamma:
+        if gamma and any(t not in tg.TERMS for t in self.pn):     # a deadline acts on the step, beside the plan
             raise SystemExit("STOP: personal terms cannot be planned with (a map per trip and day)")
+        self.block = spec.get("block_deg")
         # views: one-step terms of the date of the step; a planning model plans with its maps only, the view is added to the step
         self.vn = [t[5:] for t in self.terms if t.startswith("view:")]
         self.vnames = [f"view:{v}:{x}" for v in self.vn for x in P.views().names(v)]
@@ -513,7 +518,7 @@ class Model:
         self.nf, self.ne = self.X.shape[3], len(self.pn) + len(self.vnames)
         self.H = P.H if (self.gamma and self.nf) else 0          # values by the heading on arrival (forward.lookahead_headings)
         self.n, self.K = self.nm + self.nf + self.ne, P.K
-        self.nq = P.place([0], [0], [0], [0])[1] if self.act else 0
+        self.nq = P.place([0], [0], [0], [0], self.block)[1] if self.act else 0
         self.C = torch.eye(self.n, device=P.dev) if scale is None else torch.as_tensor(scale, dtype=torch.float32, device=P.dev)
         self.size = self.n if not self.own else self.K * self.n + self.K * self.K + self.K * 5 + self.K * self.nq * 9
         self.lG = torch.as_tensor(np.log(np.clip(P.G, 1e-6, None)), dtype=torch.float32, device=P.dev)
@@ -564,7 +569,7 @@ class Model:
             d["x"] = torch.as_tensor(P.trip_terms(P.pm[idx], (P.bin[idx] + .5) * P.step), dtype=torch.float32, device=P.dev)
             if self.act:
                 d["sec"] = torch.as_tensor(P.sector(idx), device=P.dev).long()
-                d["pl"] = torch.as_tensor(P.place(s["lat"], s["lon"], P.pm[idx], (P.bin[idx] + .5) * P.step)[0], device=P.dev).long()
+                d["pl"] = torch.as_tensor(P.place(s["lat"], s["lon"], P.pm[idx], (P.bin[idx] + .5) * P.step, self.block)[0], device=P.dev).long()
         ix = torch.as_tensor(np.array(idx))
         c = P.cand[ix].to(P.dev)
         lk, lp = P.logK[ix].to(P.dev), P.lprior[ix].to(P.dev)
@@ -738,7 +743,8 @@ class Model:
 
 
 def specs(cfg, split, k=None):
-    return {n: m for n, m in cfg["destination"]["models"].items() if split in m.get("splits", ["animal"])
+    use = cfg["destination"].get("use_models")
+    return {n: m for n, m in cfg["destination"]["models"].items() if (not use or n in use) and split in m.get("splits", ["animal"])
             and (k is None or not m.get("states") or int(k) in [int(x) for x in m["states"]])}
 
 
@@ -989,7 +995,7 @@ def walk(P, m, z, trips, n, seed, tilt=None):
                 v = v + tilt(np.arange(N)[i], la[i], lo[i], ce, b[i])[..., None]
             if m.act:
                 Q = p["Q"].cpu().numpy()
-                pl = P.place(la[i], lo[i], pm[i], (b[i] + .5) * P.step)[0]
+                pl = P.place(la[i], lo[i], pm[i], (b[i] + .5) * P.step, m.block)[0]
                 if P.fw.get("directions") == "true_bearing":
                     sec = true_sectors(g, la[i], lo[i], c, float(P.fw.get("stay_km", 40)))
                 else:

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `telemetry.body_condition`: what drift rate at sea goes with (the turn for home, keeping to one's own route, condition at the start,
+  giving birth afterwards, warm years), with chance levels from trips shuffled within trip type.
+- `models.irl.trip_phases`: whether the hidden modes of finished `destination_reward` models stand for phases of a trip and for a change in
+  body condition, whether animals fatten where the reward is high, and the directions that free action values add.
+- `models.irl.trip_goals`: aims `course_day<D>` (the course taken again on day D), `aim --kinds`, and joined windows such as `30-inf`.
+- `models.irl.destination_reward`: `use_models`, `block_deg` per model (360: free directions without place), and deadline terms beside a
+  planned reward.
 - `models.irl.trip_goals`: aims `course` (constant compass course, a rhumb line) and `course_reset` (taken again some days after departure),
   chosen with `trip_goals.kinds`. The earlier rival `heading` held the starting bearing of the shortest line, which passes a far place on
   its poleward side; comparisons of `goal` with `heading` on long trips should be read again with `course`.

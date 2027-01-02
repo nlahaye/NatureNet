@@ -20,6 +20,7 @@ Aims (stage aim; a layer on a finished model, whose weights stay as they are)
   goal       pulled to a place: after a push off the course it aims anew
   course     holds the constant compass course (rhumb line) from home to that place: after a push it goes on parallel to the old course
   course_reset   the same, but the course is taken once more, from where the animal is ``course_from`` days after departure
+  course_day<D>  course_reset with its own day D, e.g. course_day30: is one day special, or does any recent position do?
   heading    holds the bearing with which the SHORTEST line to the place starts. Over thousands of km this passes the place on its
              poleward side, so it is no fair rival of goal on long trips; kept for the runs that have it. Use course.
       P(trip) = sum_g p(g) prod_t P(step t | model, exp(w(window) * progress_g(cell))),  progress in 100 km
@@ -39,7 +40,7 @@ Config (destination yaml)::
       regions: {mexico: {lat: [0, 31]}}  # colonies read together; all others are called ``other``
       types: {"0": short, "1": long}
       read: {animal: [{model: m, reference: r, check: {short: 30, long: 60}}, ...]}
-                              # also ``region: mexico`` or ``window: 30-60``: step is read there; without ``check`` step alone decides
+                              # also ``region: mexico`` or ``window: 30-60`` (30-inf): step is read there; without ``check`` step alone decides
 
 summary writes, with intervals over animals:
   plan_timing.csv, plan_timing_trips.csv   does the date of return follow the date of departure? slope 0 = fixed date, 1 = fixed length
@@ -52,6 +53,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -63,6 +65,7 @@ from . import departure as dp
 
 TERMS = ("deadline:date", "deadline:length")
 KINDS = ("goal", "heading", "course", "course_reset")
+AGAIN = re.compile(r"course_day(\d+)$")
 YEAR = 365.25
 
 
@@ -166,8 +169,9 @@ class Aims:
     """Progress of a move towards every aim of its trip type (100 km), as a place or along a compass course."""
 
     def __init__(self, P, kind):
-        if kind not in KINDS:
-            raise SystemExit(f"STOP: aims are {KINDS}, not {kind}")
+        day = AGAIN.match(kind)
+        if kind not in KINDS and not day:
+            raise SystemExit(f"STOP: aims are {KINDS} and course_day<D>, not {kind}")
         o = settings(P.c)
         self.P, self.kind, self.G = P, kind, int(o.get("goals", 8))
         t = self.t = timing(P.s, P.step, float(o.get("near_km", 300)))
@@ -189,7 +193,7 @@ class Aims:
         w = aim_windows(P.c)
         self.win = np.array([next(i for i, (lo, hi) in enumerate(w) if lo <= d < hi) for d in self.day])
         self.nw = len(w)
-        self.again = self.day >= (float(o.get("course_from", 12)) if kind == "course_reset" else np.inf)     # by day bin
+        self.again = self.day >= (float(day.group(1)) if day else float(o.get("course_from", 12)) if kind == "course_reset" else np.inf)     # by day bin
 
     def course(self, pm, lat, lon):
         """(n, aims) compass course (rad) from these places to the aims."""
@@ -347,7 +351,7 @@ def tilt(A, W, lp, trips, n, seed):
     return add
 
 
-def aim(cfg, k, split, fold, base):
+def aim(cfg, k, split, fold, base, kinds=None):
     from . import destination_reward as dr
     c, od = cfg["destination"], dr.model_dir(cfg, k, split, fold)
     sp = dr.specs(cfg, split, k)
@@ -356,7 +360,7 @@ def aim(cfg, k, split, fold, base):
     src = os.path.join(od, base + ".npz")
     if not os.path.exists(src):
         raise SystemExit(f"STOP: not fitted yet: {src}")
-    names = {x: f"{base}_aim_{x}" for x in settings(c).get("kinds") or KINDS[:2]}
+    names = {x: f"{base}_aim_{x}" for x in kinds or settings(c).get("kinds") or KINDS[:2]}
     done = {x: os.path.join(od, n + ".sim.parquet") for x, n in names.items()}
     todo = [x for x in names if not (os.path.exists(done[x]) and os.path.getmtime(done[x]) > os.path.getmtime(src))]
     if not todo:
@@ -472,7 +476,11 @@ def summary(cfg, suffix=""):
                 if len(i) < len(a.index.union(b.index)):
                     print(f"WARNING: {m} and {ref}: {len(a.index.union(b.index)) - len(i)} steps are not in both")
                 a, b, rng, key = a.loc[i], b.loc[i], np.random.default_rng(0), dict(states=k, split=split, model=m, reference=ref)
-                x = pd.DataFrame(dp.read_steps(b, a, [(0.0, np.inf)] + wins, rng, n))
+                every = [(0.0, np.inf)] + wins
+                if r.get("window"):                              # also one that joins several windows, e.g. 30-inf
+                    w = tuple(float(y) for y in str(r["window"]).split("-"))
+                    every += [w] if w not in every else []
+                x = pd.DataFrame(dp.read_steps(b, a, every, rng, n))
                 x["trips"] = x["trips"].map(lambda v: types.get(v, v))
                 steps.append(x.assign(**key))
                 f = x[(x["window"] == (r.get("window") or "0-inf")) & (x["trips"] == "all") & (x["home"] == (r.get("region") or "all"))]
@@ -532,6 +540,7 @@ def main(argv=None):
     ap.add_argument("--split", default="animal")
     ap.add_argument("--fold", type=int, default=0)
     ap.add_argument("--base", help="aim: the finished model that gets the layer")
+    ap.add_argument("--kinds", nargs="+", help="aim: these kinds instead of trip_goals.kinds")
     ap.add_argument("--suffix", default="")
     a = ap.parse_args(argv)
     if os.environ.get("OMP_NUM_THREADS"):
@@ -541,7 +550,7 @@ def main(argv=None):
         return summary(cfg, a.suffix)
     if not a.base:
         raise SystemExit("STOP: aim needs --base")
-    aim(cfg, a.states, a.split, a.fold, a.base)
+    aim(cfg, a.states, a.split, a.fold, a.base, a.kinds)
 
 
 if __name__ == "__main__":
