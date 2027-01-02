@@ -304,6 +304,12 @@ def fit_tentative_steps(s):
 
 
 def splits(s, sp, seed):
+    if sp.get("columns"):                                         # one column per fold ("heat_{fold}"): 0 = train, 1 = test, empty = neither
+        f, out = pd.read_csv(sp["folds_csv"], dtype={"uid": str}).set_index("uid"), []
+        for k in range(int(sp["folds"])):
+            v = s["uid"].map(f[sp["columns"].format(fold=k)]).to_numpy(float)
+            out.append((np.flatnonzero(v == 0), np.flatnonzero((v == 1) & (s["rep"] == 0).to_numpy())))
+        return out
     if sp.get("folds_csv"):
         f = pd.read_csv(sp["folds_csv"], dtype={"uid": str}).set_index("uid")[sp["column"]]
         f, own, out = s["uid"].map(f).to_numpy(float), (s["rep"] == 0).to_numpy(), []
