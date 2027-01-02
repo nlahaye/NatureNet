@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `telemetry.weighed_condition`: links a published table of weights of elephant seals to tracked trips (order of deployment, trip length, age,
+  pup), and tests drift rate, condition at the start, route, pups, movement states and rewards against weight gained in kilograms.
 - `telemetry.body_condition`: what drift rate at sea goes with (the turn for home, keeping to one's own route, condition at the start,
   giving birth afterwards, warm years), with chance levels from trips shuffled within trip type.
 - `models.irl.trip_phases`: whether the hidden modes of finished `destination_reward` models stand for phases of a trip and for a change in
