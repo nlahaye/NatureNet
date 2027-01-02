@@ -28,6 +28,7 @@ Config (destination yaml)::
       read: {animal: [[model, reference], ...], repeat: [...]}
       min_share: 0.25                # of the miss of the first window that must go
       types: {"0": short, "1": long}
+      colonies: {mexico: {lat: [0, 31]}}   # for terms like depart:coast@mexico: what these colonies do differently
 
 summary writes, with intervals over animals:
   departure_steps.csv    by window, trip type and colony: course seen and expected, miss = length of the mean difference between the
@@ -86,6 +87,15 @@ def coast_coordinates(lat, lon, line, every=5.0):
 def maps(P, term):
     """(groups, bins, W, F) and names: one or two distances (100 km) per window and trip type."""
     c, k = P.c, P.keys
+    term, _, only = term.partition("@")                          # @<name of departure.colonies>: these colonies only, both trip types
+    here = np.ones(len(k), bool)
+    if only:
+        r = ((c.get("departure") or {}).get("colonies") or {}).get(only)
+        if not r:
+            raise SystemExit(f"STOP: {term}@{only} needs departure.colonies.{only}: {{lat: [from, to]}}")
+        here = k["la"].between(*r["lat"]).to_numpy()
+        if not here.any():
+            print(f"WARNING: no trip starts from {only}; {term}@{only} does nothing")
     la0, lo0 = k["la"].to_numpy(), k["lo"].to_numpy()
     if term == "depart:heading":
         n = (P.lat[None] - la0[:, None]) * KM / 100
@@ -103,10 +113,10 @@ def maps(P, term):
         raise SystemExit(f"STOP: unknown term {term}")
     mid, out, names = (np.arange(P.nb) + 0.5) * P.step, [], []
     for lo, hi in windows(c):
-        for t in np.unique(P.pm):
-            on = ((mid >= lo) & (mid < hi))[None] & (k["pm"].to_numpy() == t)[:, None]
+        for t in [None] if only else np.unique(P.pm):
+            on = ((mid >= lo) & (mid < hi))[None] & (here if t is None else k["pm"].to_numpy() == t)[:, None]
             out.append((v[:, None] * on[:, :, None, None]).astype(np.float32))
-            names += [f"{term}:{w}:day{lo:g}-{hi:g}:type{int(t)}" for w in what]
+            names += [f"{term}:{w}:day{lo:g}-{hi:g}:" + (only if t is None else f"type{int(t)}") for w in what]
     return np.concatenate(out, 3), names
 
 

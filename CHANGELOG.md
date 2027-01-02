@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `models.irl.trip_goals`: terms `deadline:date` and `deadline:length` for `destination_reward` (days late for the usual return if the animal
+  goes home from a cell), stage `aim` (each trip keeps a hidden aim on top of a finished model, steered to as a place or as a compass
+  course, with equal numbers of weights) and stage `summary` (date against length of trips, gains by window, type and region, simulated trips).
+- `models.irl.departure`: `depart:coast@<colonies>`, what some colonies do differently (`departure.colonies`).
+- `models.irl.cell_views`: `from_day` beside `until_day`, so a view can have its own weights in a window of days.
+- `models.irl.destination_reward`: simulated trips also report `home_error_km`, the error of the distance to home.
 - `models.irl.departure`: terms of the first days of a trip for `destination_reward` (`depart:heading` one shared compass course,
   `depart:coast` following a coast line, `depart:offshore` only away from it, `start_own` / `goal_own` the animal's own earlier trips, `_other` those of other animals) and
   stage `summary`, which reads the miss, course and score of the first days and the simulated trips by trip type.

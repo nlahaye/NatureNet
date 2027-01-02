@@ -18,7 +18,7 @@ Config (``views`` in the destination yaml; a model uses one with the term ``view
 
 ``average``: every scene is replaced by the mean of the scenes of OTHER years within ``days`` of its day of the year: what an
 animal could know without seeing this year's ocean. ``until_day``: the features are 0 from this day of the trip on (middle of the
-day bin), so the view describes the departure only.
+day bin), so the view describes the departure only. ``from_day``: 0 before this day; with both, a window of its own weights.
 ``cells`` names a file of ``cells`` in the reward yaml (cell_stack or point_cells layout); ``columns``: names or patterns, all
 by default. ``of`` copies another view; its own keys win.
 
@@ -131,6 +131,14 @@ class CellViews:
     def _col(self, v):
         return "t_wrong" if v.get("wrong_year") else "t"
 
+    def _timed(self, name):
+        return any(self.spec[name].get(x) is not None for x in ("from_day", "until_day"))
+
+    def _on(self, name, day):
+        """Does the view act on this day of the trip?"""
+        v, day = self.spec[name], np.asarray(day)
+        return (day >= float(v.get("from_day") or 0)) & (day < float(np.inf if v.get("until_day") is None else v["until_day"]))
+
     def _day(self, idx):
         d = self.s["trip_day"].to_numpy(float)[idx]
         return (np.floor(d / self.step) + 0.5) * self.step if self.step else d
@@ -216,10 +224,10 @@ class CellViews:
         v, f = self.spec[name], self.field(name)
         r = self.rows(name, scenes)
         has = r >= 0
-        if v.get("until_day") is not None:
+        if self._timed(name):
             if day is None:
-                raise SystemExit(f"STOP: view {name}: until_day needs the day of the trip")
-            has = has & (np.asarray(day) < float(v["until_day"]))
+                raise SystemExit(f"STOP: view {name}: from_day and until_day need the day of the trip")
+            has = has & self._on(name, day)
         rr = np.clip(r, 0, None)
         c = np.clip(cand, 0, None)
         X, n, C = f["X"], *cand.shape
@@ -262,8 +270,8 @@ class CellViews:
         if name not in self._sc:
             s = self.s
             tr = self.train[s["rep"].to_numpy()[self.train] == 0] if "rep" in s else self.train
-            if self.spec[name].get("until_day") is not None:      # scaled on the steps it acts on
-                tr = tr[self._day(tr) < float(self.spec[name]["until_day"])]
+            if self._timed(name):                                 # scaled on the steps it acts on
+                tr = tr[self._on(name, self._day(tr))]
             rng = np.random.default_rng(self.seed + 11)
             i = np.sort(rng.choice(tr, min(4000, len(tr)), replace=False)) if len(tr) else tr
             x = self._steps_raw(name, i, cand_of(i))
@@ -315,8 +323,8 @@ class CellViews:
         m, sd = self.scale(name, cand_of)
         x = (self._steps_raw(name, idx, cand) - m) / sd
         x[cand < 0] = 0
-        if self.spec[name].get("until_day") is not None:
-            x[self._day(np.asarray(idx)) >= float(self.spec[name]["until_day"])] = 0
+        if self._timed(name):
+            x[~self._on(name, self._day(np.asarray(idx)))] = 0
         return x.astype(np.float32)
 
     def moves(self, name, la, lo, cand, ok, scenes, mem, cand_of, day=None):
@@ -326,8 +334,8 @@ class CellViews:
         st = np.where((st >= 0) & self.g.water[np.clip(st, 0, None)], st, -1)
         x = (self.raw(name, la, lo, cand, ok, scenes, mem, st, day) - m) / sd
         x[~ok] = 0
-        if self.spec[name].get("until_day") is not None:
-            x[np.asarray(day) >= float(self.spec[name]["until_day"])] = 0
+        if self._timed(name):
+            x[~self._on(name, day)] = 0
         return x.astype(np.float32)
 
     def here(self, name, la, lo, scenes):

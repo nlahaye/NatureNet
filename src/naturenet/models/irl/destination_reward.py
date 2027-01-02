@@ -20,6 +20,8 @@ Every model starts from the movement states (HMM with K states, layered_reward h
                  route_own / _other log km to the animal's other training trips / to those of similar animals (split repeat)
                  place_own / _other log km to where it was / they were on the same day of the same type of trip (split repeat)
                  depart:heading, depart:coast   shared course or coast of the first days (departure)
+                 depart:coast@<colonies>        the same for some colonies, added to depart:coast (departure)
+                 deadline:date, deadline:length days late for the usual return if it goes home from here (trip_goals)
                  start_own / _other, goal_own / _other   first days and farthest point of earlier trips (departure; split repeat)
   gammas         planning. V is the value of a cell for the moves after this one. It is solved backwards through the days of the trip,
                  so the animal knows how homing and destination change with the season:
@@ -105,9 +107,10 @@ from . import cell_views as cv
 from . import departure as dp
 from . import layered_reward as lr
 from . import run_cell_reward as rc
+from . import trip_goals as tg
 from .cell_reward import R_KM, kernel
 
-PERSONAL = ("route_own", "route_other", "place_own", "place_other") + dp.OWN
+PERSONAL = ("route_own", "route_other", "place_own", "place_other") + dp.OWN + tg.TERMS
 NEG = -1e9
 
 
@@ -325,7 +328,7 @@ class Problem:
                 v = [d[int(a), int(b)] for a, b in zip(k["cf"], k["pm"])]
                 out.append(np.stack([q[0] if x == "destination" else np.broadcast_to(q[1], q[0].shape) for q in v])[..., None])
                 names.append(x)
-            elif x in dp.TERMS:
+            elif x.split("@")[0] in dp.TERMS:
                 v, nm = dp.maps(self, x)
                 out.append(v)
                 names += nm
@@ -341,6 +344,9 @@ class Problem:
             return self._personal[term]
         if term in dp.OWN:
             self._personal.update(dp.personal(self))
+            return self._personal[term]
+        if term in tg.TERMS:
+            self._personal[term] = tg.Deadline(self, term)
             return self._personal[term]
         s = self.s[self.s["rep"] == 0]
         t = s.drop_duplicates("uid").set_index("uid")
@@ -913,8 +919,9 @@ def stretches(P, least):
 
 
 @torch.no_grad()
-def walk(P, m, z, trips, n, seed):
-    """Simulated positions (trips, n, steps + 1) x 2; all trips at once, longest first."""
+def walk(P, m, z, trips, n, seed, tilt=None):
+    """Simulated positions (trips, n, steps + 1) x 2; all trips at once, longest first. tilt(rows, lat, lon, cells, day bins)
+    adds to the reward of the candidate cells (trip_goals: every simulated trip keeps its own aim)."""
     g, D, dev = P.D.g, P.D, P.dev
     rng = np.random.default_rng(seed)
     p = m.unpack(torch.as_tensor(z, dtype=torch.float32, device=dev))
@@ -978,6 +985,8 @@ def walk(P, m, z, trips, n, seed):
                                             (b[i] + .5) * P.step)
                                     for x in m.vn], 2)
                 v = v + E.astype(float) @ wv.T
+            if tilt is not None:
+                v = v + tilt(np.arange(N)[i], la[i], lo[i], ce, b[i])[..., None]
             if m.act:
                 Q = p["Q"].cpu().numpy()
                 pl = P.place(la[i], lo[i], pm[i], (b[i] + .5) * P.step)[0]
@@ -1050,6 +1059,7 @@ def judge(P, path, trips, days, routes):
         y = np.r_[t["lat"], t["lat2"].iloc[-1]], np.r_[t["lon"], t["lon2"].iloc[-1]]
         info = dict(uid=t["uid"].iloc[0], group=str(t["group_id"].iloc[0]), trip_year=t["trip_year"].iloc[0], pm=t["pm"].iloc[0],
                     first_day=t["trip_day"].iloc[0])
+        home = float(t["home_lat"].iloc[0]), float(t["home_lon"].iloc[0])
         for d in days:
             q = int(round(d / P.step))
             if q > len(t):
@@ -1057,7 +1067,8 @@ def judge(P, path, trips, days, routes):
             e, x = rc.km(la[:, q], lo[:, q], y[0][q], y[1][q]), rc.km(la[:, None, q], lo[:, None, q], la[None, :, q], lo[None, :, q])
             n = len(e)
             rows.append(dict(info, day=d, energy_km=e.mean() - x.sum() / (2 * n * (n - 1)), distance_km=e.mean(), spread_km=x.sum() / (n * (n - 1)),
-                             lat_error=la[:, q].mean() - y[0][q], lon_error=lo[:, q].mean() - y[1][q]))
+                             lat_error=la[:, q].mean() - y[0][q], lon_error=lo[:, q].mean() - y[1][q],
+                             home_error_km=rc.km(la[:, q], lo[:, q], *home).mean() - rc.km(y[0][q], y[1][q], *home)))
         k = slice(1, len(t) + 1)
         r = dict(info, day=0, lat_error=la[:, k].mean() - y[0][1:].mean(), lon_error=lo[:, k].mean() - y[1][1:].mean())
         near = routes.get(info["uid"]) if routes else None
